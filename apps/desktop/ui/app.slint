@@ -62,6 +62,10 @@ export struct Prefs {
     android-codec: string,    // auto | h264 | h265
     android-profile: string,  // low-latency | balanced | high-quality | streaming | custom
     android-encoder: string,  // "" = automatic, else a MediaCodec name from the phone's list
+    android-rotation: string, // auto | 0 | 90 | 180 | 270: separate from `rotation`, so fixing an
+                              // upside-down Android phone does not turn an iPhone picture
+    auto-reconnect: bool,     // start mirroring automatically when a phone is plugged in over USB
+    hide-mi-input-notice: bool, // "Don't show this again" for the MIUI mouse-control hint
     update-check: bool,       // look for a new version at start (v2.5.1)
     update-channel: string,   // "" = this build's own | stable | beta
 }
@@ -86,6 +90,13 @@ component TopBar inherits Rectangle {
     callback mute();
     callback rotate();
     callback fit-next();
+    // Phone panel off, mirroring on (Android only: scrcpy's screen power mode,
+    // which no Apple path can reach).
+    callback screen-off-toggle();
+    in property <bool> screen-off;
+    // Android and mirroring: the only state in which the button does anything.
+    in property <bool> can-screen-off;
+    callback toggle-immersive();
     callback window-action(string);
     in property <string> fit;
     in property <bool> compact;
@@ -97,8 +108,22 @@ component TopBar inherits Rectangle {
     property <bool> busy: phase == "connecting" || phase == "activating";
     // AirPlay receiver on, waiting for the device to pick it.
     in property <bool> listening;
-    height: 46px;
-    // Empty header space moves the window; double-click maximises.
+    // Immersive mode: a slim header carrying the immersive button and the
+    // window controls.
+    in property <bool> immersive;
+    height: root.immersive ? 30px : 46px;
+    // Geometry of the immersive button and of the window controls next to it:
+    // read by Rust in the ZL_STAGE_TEST self-check, so "it is in the header and
+    // clear of the traffic lights" can be verified without a mouse.
+    out property <length> imm-x: imm-btn.absolute-position.x;
+    out property <length> imm-y: imm-btn.absolute-position.y;
+    out property <length> imm-w: imm-btn.width;
+    out property <length> imm-h: imm-btn.height;
+    out property <length> lights-x: lights.absolute-position.x;
+    out property <length> lights-w: lights.width;
+    // Empty header space moves the window; double-click maximises, exactly as
+    // it does with the header at full height. Immersive mode is left with the
+    // button next to the window controls, not with a gesture.
     TouchArea {
         pointer-event(e) => {
             if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
@@ -107,14 +132,15 @@ component TopBar inherits Rectangle {
         }
     }
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        padding-top: 7px;
-        padding-bottom: 7px;
+        padding-left: root.immersive ? 8px : 12px;
+        padding-right: root.immersive ? 8px : 12px;
+        padding-top: root.immersive ? 0px : 7px;
+        padding-bottom: root.immersive ? 0px : 7px;
         spacing: 6px;
         alignment: stretch;
-        // App identity: always visible, the wordmark only when there is room.
-        VerticalLayout {
+        // App identity: hidden in immersive mode, which keeps only the
+        // three window controls on the right.
+        if !root.immersive: VerticalLayout {
             alignment: center;
             Image {
                 source: @image-url("../../../ZenshiroDev/resources/assets/logo-256.png");
@@ -122,7 +148,7 @@ component TopBar inherits Rectangle {
                 height: 24px;
             }
         }
-        Text {
+        if !root.immersive: Text {
             text: "ZenLink";
             font-size: 14px;
             font-weight: 700;
@@ -130,7 +156,7 @@ component TopBar inherits Rectangle {
             vertical-alignment: center;
         }
         // Status: a dot when narrow (name in its tooltip), a pill otherwise.
-        if compact: VerticalLayout {
+        if !root.immersive && compact: VerticalLayout {
           alignment: center;
           Rectangle {
             width: 10px;
@@ -141,7 +167,7 @@ component TopBar inherits Rectangle {
             border-color: Theme.dark ? #ffffff33 : #ffffffcc;
           }
         }
-        if !compact: VerticalLayout {
+        if !root.immersive && !compact: VerticalLayout {
           alignment: center;
           Rectangle {
             width: pillT.preferred-width + 16px;
@@ -160,7 +186,7 @@ component TopBar inherits Rectangle {
             }
           }
         }
-        VerticalLayout {
+        if !root.immersive: VerticalLayout {
             alignment: center;
             horizontal-stretch: 1;
             min-width: 0px;
@@ -172,75 +198,48 @@ component TopBar inherits Rectangle {
             }
             if stats != "": Text { text: stats; font-size: 10.5px; color: Theme.text-3; overflow: elide; font-family: "Cascadia Mono"; }
         }
-        GlassButton {
-            y: (parent.height - self.height) / 2;
-            icon: "\u{E72C}";
-            label: compact ? "" : I18n.t("Restart");
-            tip: I18n.t("Restart the connection");
-            clicked => { root.restart(); }
-        }
-        if !live && !busy: GlassButton {
-            y: (parent.height - self.height) / 2;
-            primary: true;
-            icon: "\u{E768}";
-            label: compact ? "" : I18n.t("Start");
-            tip: I18n.t("Start mirroring");
-            clicked => { root.start(); }
-        }
-        if live || busy: GlassButton {
-            y: (parent.height - self.height) / 2;
-            icon: "\u{E71A}";
-            label: compact ? "" : "Stop";
-            tip: I18n.t("Stop mirroring");
-            clicked => { root.stop(); }
-        }
-        GlassButton {
-            y: (parent.height - self.height) / 2;
-            icon: muted ? "\u{E74F}" : "\u{E767}";
-            tip: muted ? I18n.t("Sound off — click to turn on") : I18n.t("Sound on PC — click to mute");
-            active: !muted;
-            clicked => { root.mute(); }
-        }
-        if !compact: GlassButton {
-            y: (parent.height - self.height) / 2;
-            icon: "\u{E7AD}";
-            clicked => { root.rotate(); }
-            tip: I18n.t("Rotate view");
-        }
-        if !compact: GlassButton {
-            y: (parent.height - self.height) / 2;
-            label: fit == "contain" ? "AUTO" : fit == "cover" ? "EDGE" : "FILL";
-            tip: I18n.t("View mode: Auto-Fit / Edge-to-Edge / Stretch");
-            active: true;
-            clicked => { root.fit-next(); }
-        }
-        GlassButton {
-            y: (parent.height - self.height) / 2;
-            icon: root.fullscreen ? "\u{E73F}" : "\u{E740}";
-            active: root.fullscreen;
-            tip: root.fullscreen ? I18n.t("Exit full screen") : I18n.t("Full screen");
-            clicked => { root.window-action("fullscreen"); }
-        }
-        GlassButton {
-            y: (parent.height - self.height) / 2;
-            icon: "\u{E700}";
-            active: menu-open;
-            tip: I18n.t("Device menu");
-            clicked => { root.menu(); }
-        }
-        GlassButton {
-            y: (parent.height - self.height) / 2;
-            icon: "\u{E713}";
-            active: settings-open;
-            tip: I18n.t("Settings");
-            clicked => { root.settings(); }
-        }
-        Rectangle {
+        // Controls live in the left rail under the picture (see AppWindow):
+        // the header only carries identity, status and the window controls,
+        // so the window can be as narrow as the picture itself.
+        if !root.immersive: Rectangle {
             width: 1px;
             background: Theme.dark ? #ffffff1f : #0000001a;
         }
+        if root.immersive: Rectangle { horizontal-stretch: 1; }
+        // Panel off, mirroring on: kept in the header because it is a
+        // "watch and control" switch, wanted while the picture is maximised
+        // and the dock may be out of the way (owner, 2026-12-13).
+        if root.can-screen-off: VerticalLayout {
+            alignment: center;
+            so-btn := GlassButton {
+                min-width: 32px;
+                max-width: 32px;
+                min-height: root.immersive ? 22px : 28px;
+                max-height: root.immersive ? 22px : 28px;
+                icon: "\u{E7F4}";
+                active: root.screen-off;
+                tip: root.screen-off ? I18n.t("Phone screen off — click to light it again") : I18n.t("Turn the phone screen off (mirroring and taps keep working)");
+                clicked => { root.screen-off-toggle(); }
+            }
+        }
+        // Immersive mode: the way in sits next to the window controls, which
+        // is where the pointer already is when the rail and dock are out of
+        // reach. It stays in immersive mode, as the way back out.
+        VerticalLayout {
+            alignment: center;
+            imm-btn := GlassButton {
+                min-width: 32px;
+                max-width: 32px;
+                min-height: root.immersive ? 22px : 28px;
+                max-height: root.immersive ? 22px : 28px;
+                icon: "\u{E9A6}";
+                active: root.immersive;
+                tip: root.immersive ? I18n.t("Leave immersive mode") : I18n.t("Immersive mode — hide the left and bottom buttons");
+                clicked => { root.toggle-immersive(); }
+            }
+        }
         Rectangle { width: 2px; }
-        TrafficLights {
+        lights := TrafficLights {
             maximized: root.maximized;
             act(a) => { root.window-action(a); }
         }
@@ -255,6 +254,23 @@ component BottomBar inherits Rectangle {
     // Android: its own buttons (Back, Home, Recents, panels, volume, power).
     in property <bool> android;
     height: 46px;
+    // Wheel over the bar scrolls the row sideways. Slint's Flickable only takes
+    // a wheel along an axis it can really overflow, and this capsule overflows
+    // sideways only — so a normal vertical wheel was dropped and the buttons
+    // past the right edge (volume, in a narrow window) could only be reached by
+    // dragging. This band sits under the capsule: the chips still win the
+    // clicks, and a rejected wheel falls through to here and feeds its y into
+    // the row's x.
+    TouchArea {
+        x: dock.x;
+        width: dock.width;
+        height: root.height;
+        scroll-event(e) => {
+            if fl.content-width <= fl.width { return reject; }
+            fl.content-x = min(0px, max(fl.width - fl.content-width, fl.content-x + (e.delta-x != 0px ? e.delta-x : e.delta-y)));
+            return accept;
+        }
+    }
     dock := Glass {
         width: min(root.width, row.min-width);
         x: (root.width - self.width) / 2;
@@ -278,12 +294,13 @@ component BottomBar inherits Rectangle {
                 if !root.android: Chip { icon: "\u{E76C}"; tip: I18n.t("Swipe from the left edge (back, also Alt+←)"); label: compact ? "" : I18n.t("Swipe right"); clicked => { root.action("swipe-right"); } }
                 Rectangle { width: 1px; background: Theme.dark ? #ffffff1f : #0000001a; }
                 if !root.android: Chip { icon: "\u{E9E9}"; tip: I18n.t("Control Center"); label: compact ? "" : "Control"; clicked => { root.action("control-center"); } }
+                // Lock sits right before Apps on Android so it is easy to reach.
+                Chip { icon: "\u{E72E}"; tip: root.android ? I18n.t("Power button (lock / wake the screen)") : I18n.t("Lock screen"); label: compact ? "" : I18n.t("Lock"); clicked => { root.action("lock"); } }
                 if root.android: Chip { icon: "\u{E71D}"; tip: I18n.t("Phone apps (open on the phone or in a new window)"); label: compact ? "" : I18n.t("Apps"); clicked => { root.action("apps"); } }
                 if root.android: Chip { icon: "\u{E9E9}"; tip: I18n.t("Quick Settings"); label: compact ? "" : "Quick"; clicked => { root.action("quick-settings"); } }
                 Chip { icon: "\u{EA8F}"; tip: I18n.t("Notifications"); label: compact ? "" : I18n.t("Alerts"); clicked => { root.action("notifications"); } }
                 if root.android: Chip { icon: "\u{E993}"; tip: I18n.t("Phone volume down"); label: ""; clicked => { root.action("vol-down"); } }
                 if root.android: Chip { icon: "\u{E995}"; tip: I18n.t("Phone volume up"); label: ""; clicked => { root.action("vol-up"); } }
-                Chip { icon: "\u{E72E}"; tip: root.android ? I18n.t("Power button (lock / wake the screen)") : I18n.t("Lock screen"); label: compact ? "" : I18n.t("Lock"); clicked => { root.action("lock"); } }
             }
         }
     }
@@ -834,26 +851,68 @@ component NoticeSheet inherits Rectangle {
     in property <string> body;
     in property <string> ok;
     in property <string> cancel;
+    // "passthrough" hints (e.g. the MIUI input unlock guide) must not block the
+    // mirrored picture: no dimming, no click-swallowing backdrop, and the card
+    // docks at the top so the phone screen stays usable underneath.
+    in property <bool> passthrough: false;
+    // Only hints that will repeat offer "Don't show this again".
+    in property <bool> show-remember: false;
+    in-out property <bool> remember: false;
+    // Where the card sits, in window coordinates. The mirror picture is a native
+    // child window that always paints over Slint, so main.rs cuts this rectangle
+    // out of it (VideoView::set_holes); without that the right half of the card
+    // disappears behind the video. A timer reads the geometry because `init`
+    // runs before the first layout pass; the sheet only exists while open, so
+    // this costs nothing when no notice is showing.
+    out property <length> card-x;
+    out property <length> card-y;
+    out property <length> card-w;
+    out property <length> card-h;
+    Timer {
+        interval: 100ms;
+        running: true;
+        triggered => {
+            root.card-x = card.absolute-position.x;
+            root.card-y = card.absolute-position.y;
+            root.card-w = card.width;
+            root.card-h = card.height;
+        }
+    }
     callback answer(bool);
     property <float> t: 0;
     init => { self.t = 1; }
     animate t { duration: 300ms; easing: cubic-bezier(0.05, 0.7, 0.1, 1); }
-    background: #000000.with-alpha(0.5 * t);
-    TouchArea { } // swallow clicks behind the sheet
-    Glass {
+    background: root.passthrough ? transparent : #000000.with-alpha(0.5 * t);
+    if !root.passthrough: TouchArea { } // swallow clicks behind a modal sheet
+    card := Glass {
         strong: true;
         background: Theme.dark ? #1c1c1ef2 : #f6f6f9f2;
         border-radius: 20px;
         width: min(parent.width - 24px, 440px);
         height: min(parent.height - 24px, ncol.preferred-height + 2px);
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2 + 20px * (1 - root.t);
+        y: root.passthrough ? 12px + 20px * (1 - root.t)
+                            : (parent.height - self.height) / 2 + 20px * (1 - root.t);
         opacity: root.t;
         ncol := VerticalLayout {
             padding: 20px;
             spacing: 12px;
             Text { text: root.title; font-size: 16px; font-weight: 800; color: Theme.text; wrap: word-wrap; }
             Text { text: root.body; font-size: 12px; color: Theme.text-2; wrap: word-wrap; }
+            if root.show-remember: HorizontalLayout {
+                alignment: start;
+                spacing: 9px;
+                Toggle {
+                    checked: root.remember;
+                    toggled(v) => { root.remember = v; }
+                }
+                Text {
+                    text: I18n.t("Don't show this again");
+                    font-size: 11.5px;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                }
+            }
             if root.ok != "" || root.cancel != "": HorizontalLayout {
                 alignment: end;
                 spacing: 8px;
@@ -862,6 +921,8 @@ component NoticeSheet inherits Rectangle {
             }
         }
     }
+    // Reported while this sheet exists; main.rs reads it only when the sheet is
+    // open, so the values are live at that moment.
 }
 
 // Close button / Alt+F4 while the close action is "ask". choose(act, remember):
@@ -1429,7 +1490,7 @@ component AndroidVideoCard inherits Card {
     // Windows can decode H.265 (HEVC Video Extensions or a GPU driver decoder).
     in property <bool> hevc-ok;
     callback changed(Prefs);
-    title: I18n.t("Android video");
+    title: I18n.t("Picture quality");
     icon: "\u{E714}";
     tint-a: #3ddc84;
     tint-b: #1f9d55;
@@ -1490,6 +1551,19 @@ component AndroidVideoCard inherits Card {
     if AndroidEnc.using != "": Row {
         label: I18n.t("In use");
         hint: AndroidEnc.using;
+    }
+    // Android's own angle: a few phones' encoders send the picture already
+    // turned 180°, so this is corrected here without touching the iPhone
+    // picture on the "Display & aspect" card.
+    Row {
+        label: I18n.t("Rotation");
+        hint: I18n.t("Turn the picture when a phone sends it upside down.");
+    }
+    Seg {
+        options: ["auto", "0", "90", "180", "270"];
+        labels: ["Auto", "0°", "90°", "180°", "270°"];
+        value: prefs.android-rotation;
+        changed(v) => { root.prefs.android-rotation = v; root.changed(root.prefs); }
     }
 }
 
@@ -1840,11 +1914,6 @@ component AndroidHome inherits Rectangle {
                     wifi-pair(a, c) => { root.wifi-pair(a, c); }
                     wifi-qr => { root.wifi-qr(); }
                     wifi-qr-cancel => { root.wifi-qr-cancel(); }
-                }
-                AndroidVideoCard {
-                    prefs: root.prefs;
-                    hevc-ok: root.hevc-ok;
-                    changed(p) => { root.prefs-changed(p); }
                 }
                 FlowStep {
                     title: I18n.t("Turn on USB debugging");
@@ -2367,10 +2436,23 @@ component SettingsPanel inherits Glass {
                     }
                 }
 
-                if root.screen == "android": AndroidVideoCard {
+                // Picture quality (formerly the left "Screen" drawer) lives here.
+                AndroidVideoCard {
                     prefs: root.prefs;
                     hevc-ok: root.hevc-ok;
                     changed(p) => { root.changed(p); }
+                }
+
+                Card {
+                    title: I18n.t("Auto reconnect");
+                    icon: "\u{E8AB}";
+                    tint-a: #34d399;
+                    tint-b: #059669;
+                    info: I18n.t("Start mirroring automatically when a phone is connected over USB. Turns on when the phone is ready; needs USB debugging enabled.");
+                    Row {
+                        label: I18n.t("Auto reconnect");
+                        Toggle { checked: prefs.auto-reconnect; toggled(v) => { root.prefs.auto-reconnect = v; root.changed(root.prefs); } }
+                    }
                 }
 
                 if root.screen != "android" && !root.studio: Card {
@@ -2762,6 +2844,108 @@ export global AppInfo {
     in property <bool> store;
 }
 
+// The control rail: the glass capsule of round buttons left of the picture.
+// A layout column while the window has a header; in full screen the header row
+// is gone, so the same rail floats over the picture instead and slides out
+// when the pointer reaches the left edge (see AppWindow).
+component ControlRail inherits Rectangle {
+    in property <bool> live;
+    in property <bool> busy;
+    in property <bool> muted;
+    in property <bool> settings-open;
+    in property <bool> menu-open;
+    in property <bool> fullscreen;
+    in property <string> fit;
+    callback act(string);
+    width: 56px;
+    // Fixed height: 9 buttons × 32 + 8 × 4 spacing + 12 padding.
+    // (Deriving it from the layout would form a binding loop with the
+    // window's own preferred height.)
+    Rectangle {
+        x: 3px;
+        y: 8px;
+        width: 50px;
+        height: 332px;
+        border-radius: 22px;
+        background: Theme.dark ? #20222ed9 : #ffffffdd;
+        border-width: 1px;
+        border-color: Theme.line;
+        drop-shadow-blur: 8px;
+        drop-shadow-offset-y: 2px;
+        drop-shadow-color: #00000024;
+        railCol := VerticalLayout {
+            padding: 6px;
+            spacing: 4px;
+            // Device sidebar.
+            GlassButton {
+                // A side pane with the arrow pointing where the sidebar is
+                // about to go: right while it is closed (it will slide out),
+                // left while it is open (it will slide back). The hamburger
+                // (E700) read as "menu" and said nothing about collapsing,
+                // which is all this button does.
+                icon: root.menu-open ? "\u{E8A0}" : "\u{E89F}";
+                active: root.menu-open;
+                tip: I18n.t("Show / hide the device sidebar");
+                clicked => { root.act("menu"); }
+            }
+            GlassButton {
+                icon: "\u{E72C}";
+                tip: I18n.t("Restart the connection");
+                clicked => { root.act("restart"); }
+            }
+            if root.live: GlassButton {
+                icon: "\u{E71A}";
+                tip: I18n.t("Stop mirroring");
+                clicked => { root.act("stop"); }
+            }
+            if !root.live && !root.busy: GlassButton {
+                primary: true;
+                icon: "\u{E768}";
+                tip: I18n.t("Start mirroring");
+                clicked => { root.act("start"); }
+            }
+            GlassButton {
+                icon: root.muted ? "\u{E74F}" : "\u{E767}";
+                active: !root.muted;
+                tip: root.muted ? I18n.t("Sound off — click to turn on") : I18n.t("Sound on PC — click to mute");
+                clicked => { root.act("mute"); }
+            }
+            GlassButton {
+                icon: "\u{E7AD}";
+                tip: I18n.t("Rotate view");
+                clicked => { root.act("rotate"); }
+            }
+            GlassButton {
+                label: root.fit == "contain" ? "AUTO" : root.fit == "cover" ? "EDGE" : "FILL";
+                tip: I18n.t("View mode: Auto-Fit / Edge-to-Edge / Stretch");
+                active: true;
+                clicked => { root.act("fit-mode"); }
+            }
+            // Back to the picture's own size: its aspect at the largest size
+            // that still fits the screen. Always visible — without a picture
+            // it says what it needs instead of vanishing.
+            GlassButton {
+                label: "BEST";
+                tip: I18n.t("Best size — snap the window to the picture");
+                active: true;
+                clicked => { root.act("best"); }
+            }
+            GlassButton {
+                icon: root.fullscreen ? "\u{E73F}" : "\u{E740}";
+                active: root.fullscreen;
+                tip: root.fullscreen ? I18n.t("Exit full screen") : I18n.t("Full screen");
+                clicked => { root.act("fullscreen"); }
+            }
+            GlassButton {
+                icon: "\u{E713}";
+                active: root.settings-open;
+                tip: I18n.t("Settings");
+                clicked => { root.act("settings"); }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "ZenLink";
     icon: @image-url("../../../ZenshiroDev/resources/assets/logo-256.png");
@@ -2772,12 +2956,19 @@ export component AppWindow inherits Window {
     // screens; the first frame refits it to the picture.
     preferred-width: 620px;
     preferred-height: 900px;
-    min-width: 470px; // header fits (logo, name, buttons, window controls)
+    // Header minimum while no picture is on (logo, name, buttons, window
+    // controls). While a picture fills the window in Auto-fit, Rust lowers it
+    // to the picture's own width, otherwise the 470 px floor stopped a
+    // portrait picture's window from closing its glass margins (2026-12-06).
+    min-width: root.fit-min-width;
     min-height: 420px;
     default-font-family: "Segoe UI Variable Text";
 
+    in property <length> fit-min-width: 470px;
     in-out property <Prefs> prefs;
-    in-out property <bool> settings-open: true; // Settings start open (docked at the side)
+    // Settings start closed (owner, 2026-12-12): launch shows the picture, not
+    // a 368px panel; the header button opens Settings when it is wanted.
+    in-out property <bool> settings-open: false;
     in property <string> phase: "idle";
     in property <string> device;
     in property <string> link;
@@ -2811,6 +3002,15 @@ export component AppWindow inherits Window {
     callback save-passcode(string);
     // Notice sheet (driver changes).
     in property <bool> sheet-open;
+    in property <bool> sheet-passthrough;
+    // Hints that repeat get a "Don't show this again" toggle.
+    in property <bool> sheet-remember-visible;
+    in-out property <bool> sheet-remember;
+    // Card geometry, forwarded to main.rs so it can cut the picture around it.
+    out property <length> sheet-card-x;
+    out property <length> sheet-card-y;
+    out property <length> sheet-card-w;
+    out property <length> sheet-card-h;
     in property <string> sheet-title;
     in property <string> sheet-body;
     in property <string> sheet-ok;
@@ -2841,11 +3041,18 @@ export component AppWindow inherits Window {
     in property <string> android-device;
     in property <string> android-link;
     in property <string> android-message;
+    // The phone's panel is dark on purpose while mirroring goes on (Alt+O).
+    in-out property <bool> screen-off: false;
     in property <bool> hevc-ok;
     callback android-start(int);
     callback android-start-via(int, string);
     // v2.6 device menu (left) and the drawer under the picture.
     in property <[RailDev]> rail-devices;
+    // "mirror" (the picture's phone) or "files" (the drawer's phone): the two
+    // lists are independent, so files can be copied to the second phone while
+    // the first one keeps the picture (owner, 2026-12-12).
+    in-out property <string> rail-tab: "mirror";
+    callback rail-tab-picked(string);
     in-out property <bool> menu-open: true;
     // "Connect a device" page in the stage.
     in-out property <bool> adding;
@@ -2914,12 +3121,33 @@ export component AppWindow inherits Window {
     in property <[DotTile]> dots-tiles;
     // The dot field is on screen (the window draws it only then).
     out property <bool> dots-on: !root.picture && root.prefs.dots && !root.adding;
+    // A click on the empty stage waits here: closing the sidebar narrows the
+    // window, so it must not happen between the two clicks of a double-click.
+    // 550ms, not 500: Slint measures the double-click between the two presses
+    // and this timer starts at the release, so the margin is the press itself.
+    // `in-out` so the self-check in main.rs (ZL_STAGE_TEST) can drive it.
+    in-out property <bool> stage-pending: false;
+    Timer {
+        interval: 550ms;
+        running: root.stage-pending;
+        triggered => {
+            root.stage-pending = false;
+            if root.menu-open { root.rail-act("menu"); }
+        }
+    }
     out property <bool> stage-hover: stage-ta.has-hover;
     out property <length> stage-mouse-x: stage-ta.mouse-x;
     out property <length> stage-mouse-y: stage-ta.mouse-y;
 
     // Where the native video view goes (logical px). Read by Rust.
     out property <length> stage-x: stage.absolute-position.x;
+    // Header immersive button and window controls (ZL_STAGE_TEST self-check).
+    out property <length> imm-x: topbar.imm-x;
+    out property <length> imm-y: topbar.imm-y;
+    out property <length> imm-w: topbar.imm-w;
+    out property <length> imm-h: topbar.imm-h;
+    out property <length> lights-x: topbar.lights-x;
+    out property <length> lights-w: topbar.lights-w;
     // Toast and tooltip rectangles: the picture (a child window) leaves
     // them open, else it would cover them (main.rs, VideoView::set_holes).
     out property <bool> tip-on: tip.visible;
@@ -2940,8 +3168,11 @@ export component AppWindow inherits Window {
     in property <float> sp: 1;
     // Materialize curves (shayann07/liquidglass, Apache-2.0): in 320 ms,
     // out 240 ms.
-    out property <length> chrome-w: 16px + 368px * sp + 216px * mp + 448px * pp;
-    out property <length> chrome-h: 16px + 46px + 8px + 8px + 46px;
+    // The left control rail is a real column (56 px), except in full screen
+    // and immersive mode. The header is slim and the dock is gone in
+    // immersive mode, so fitting uses the smaller chrome.
+    out property <length> chrome-w: ((root.fullscreen || root.immersive) ? 0px : 56px) + (root.immersive ? 8px : 16px) + 368px * sp + 160px * mp + 448px * pp;
+    out property <length> chrome-h: (root.immersive ? 8px : 16px) + (root.immersive ? 30px : 46px) + (root.immersive ? 4px : 8px) + (root.immersive ? 0px : 8px + 46px);
 
     callback start-cast();
     callback stop-cast();
@@ -2958,10 +3189,47 @@ export component AppWindow inherits Window {
     in property <string> upd-channel-own: "beta";
     callback update-action(string);
     callback settings-toggled(bool);
+    // "BEST": window to the picture's own aspect at the default fit size.
+    callback best-size();
     callback window-action(string);
     // A key press for the device (Android); true = it was sent.
     callback key-input(string, bool, bool, bool) -> bool;
     public function focus-keys() { keys.focus(); }
+    // Every control-rail button in one place: the rail that lives in the
+    // layout and the one that floats in full screen both call this.
+    public function rail-act(a: string) {
+        if a == "menu" {
+            root.menu-open = !root.menu-open;
+            if !root.menu-open && (root.drawer-screen || root.drawer-files) {
+                root.drawer-screen = false;
+                root.drawer-files = false;
+                root.files-toggled(false);
+                root.panel-toggled(false);
+            }
+            root.menu-toggled(root.menu-open);
+        } else if a == "restart" {
+            root.restart();
+        } else if a == "stop" {
+            if root.on-android { root.android-stop(); } else { root.stop-cast(); }
+        } else if a == "start" {
+            if root.screen == "apple" { root.start-cast(); }
+            if root.on-android { root.android-start(-1); }
+        } else if a == "mute" {
+            root.action("mute");
+        } else if a == "rotate" {
+            root.action("rotate");
+        } else if a == "fit-mode" {
+            root.prefs.fit = root.prefs.fit == "contain" ? "cover" : root.prefs.fit == "cover" ? "fill" : "contain";
+            root.prefs-changed(root.prefs);
+        } else if a == "best" {
+            root.best-size();
+        } else if a == "fullscreen" {
+            root.window-action("fullscreen");
+        } else if a == "settings" {
+            root.settings-open = !root.settings-open;
+            root.settings-toggled(root.settings-open);
+        }
+    }
     no-frame: true;
     forward-focus: keys;
 
@@ -2970,6 +3238,11 @@ export component AppWindow inherits Window {
     in property <bool> compact: false;
     in property <bool> is-maximized: false;
     in property <bool> fullscreen: false;
+    // Immersive mode: no left rail, no dock, and a slim header carrying the
+    // immersive button and the three window controls. Toggled from the header.
+    in property <bool> immersive: false;
+    // Full screen: the floating control rail is out (pointer at the left edge).
+    in property <bool> rail-peek: false;
     // Picture column too narrow for labelled shortcuts.
     in property <bool> compact-bar: false;
     // Full screen / maximised: square edges to the screen border (no
@@ -2991,9 +3264,11 @@ export component AppWindow inherits Window {
         border-radius: root.edge ? 0px : 12px;
         clip: true;
         VerticalLayout {
-            padding: 8px;
-            spacing: 8px;
-            TopBar {
+            // Immersive mode keeps only a small margin around the picture.
+            padding: root.immersive ? 4px : 8px;
+            spacing: root.immersive ? 4px : 8px;
+            topbar := TopBar {
+                immersive: root.immersive;
                 compact: root.compact;
                 maximized: root.is-maximized;
                 fullscreen: root.fullscreen;
@@ -3040,20 +3315,43 @@ export component AppWindow inherits Window {
                     root.prefs.fit = root.prefs.fit == "contain" ? "cover" : root.prefs.fit == "cover" ? "fill" : "contain";
                     root.prefs-changed(root.prefs);
                 }
+                screen-off: root.screen-off;
+                can-screen-off: root.on-android && root.android-phase == "streaming";
+                screen-off-toggle => { root.action("screen-off"); }
+                toggle-immersive => { root.window-action("immersive"); }
             }
             HorizontalLayout {
                 vertical-stretch: 1;
                 spacing: 0px;
+                // Left control rail: a real layout column, so the buttons are
+                // never covered by the native picture window (an OS child
+                // window always draws above Slint content).
+                if !root.fullscreen && !root.immersive: ControlRail {
+                    live:
+                        (root.screen == "apple" && root.phase == "streaming")
+                        || (root.on-android && root.android-phase == "streaming");
+                    busy:
+                        (root.screen == "apple" && (root.phase == "connecting" || root.phase == "activating"))
+                        || (root.on-android && (root.android-phase == "connecting" || root.android-phase == "activating"));
+                    muted: root.muted;
+                    settings-open: root.settings-open;
+                    menu-open: root.menu-open;
+                    fullscreen: root.fullscreen;
+                    fit: root.prefs.fit;
+                    act(a) => { root.rail-act(a); }
+                }
                 // Device menu: slides in from the left edge while the window grows.
                 if root.mp > 0.001: Rectangle {
-                    width: 216px * root.mp;
+                    width: 160px * root.mp;
                     clip: true;
                     DeviceRail {
                         x: (root.mp - 1) * 28px;
-                        width: 208px;
+                        width: 152px;
                         height: parent.height;
                         opacity: min(1, root.mp * 1.6);
                         devices: root.rail-devices;
+                        tab <=> root.rail-tab;
+                        tab-picked(t) => { root.rail-tab-picked(t); }
                         screen-on: root.drawer-screen;
                         files-on: root.drawer-files;
                         pick(i) => { root.adding = false; root.rail-pick(i); }
@@ -3070,6 +3368,9 @@ export component AppWindow inherits Window {
                             root.adding-opened();
                         }
                         home-on: root.screen == "platform" && !root.adding;
+                        // The menu is open when this is clickable, so the same
+                        // toggle path as the sidebar button puts it away.
+                        close => { root.rail-act("menu"); }
                         home => {
                             root.adding = false;
                             if root.drawer-screen || root.drawer-files {
@@ -3079,12 +3380,6 @@ export component AppWindow inherits Window {
                                 root.panel-toggled(false);
                             }
                             if root.screen != "platform" { root.change-platform(); }
-                        }
-                        screen => {
-                            root.adding = false;
-                            root.drawer-screen = !root.drawer-screen;
-                            root.drawer-files = false;
-                            root.panel-toggled(root.drawer-screen);
                         }
                         files => {
                             root.adding = false;
@@ -3099,19 +3394,6 @@ export component AppWindow inherits Window {
                 if root.pp > 0.001: Rectangle {
                     width: 448px * root.pp;
                     clip: true;
-                    if root.drawer-screen: Rectangle {
-                        x: (root.pp - 1) * 28px;
-                        width: 440px;
-                        height: parent.height;
-                        opacity: min(1, root.pp * 1.6);
-                        ScrollView {
-                            AndroidVideoCard {
-                                prefs: root.prefs;
-                                hevc-ok: root.hevc-ok;
-                                changed(p) => { root.prefs = p; root.prefs-changed(p); }
-                            }
-                        }
-                    }
                     if root.drawer-files: FilePane {
                         x: (root.pp - 1) * 28px;
                         width: 440px;
@@ -3136,7 +3418,35 @@ export component AppWindow inherits Window {
                         border-width: 1px;
                         border-color: Theme.edge;
                         clip: true;
-                        stage-ta := TouchArea { }
+                        // The empty space around the picture, not the picture:
+                        // that is a native child window drawn above this, so a
+                        // click on it never arrives here, and the panels sit on
+                        // top. Nothing else used to close the sidebar -- the
+                        // arrow that opened it is a small target on the far
+                        // side of the window.
+                        //
+                        // One click closes the sidebar, two snap the window to
+                        // the picture (same as the BEST button). Slint announces
+                        // every release as `clicked` and only then, on the even
+                        // one, as `double-clicked`, and closing the sidebar
+                        // narrows the window by 160px (main.rs). Acting on the
+                        // first click would therefore move the second one
+                        // outside the window and a double-click could never
+                        // complete, so the close is held for one double-click
+                        // interval and dropped if the second click arrives.
+                        stage-ta := TouchArea {
+                            // Only while there is something to put away: with the
+                            // sidebar already closed this would arm a timer that
+                            // has nothing to do, and a double-click still works
+                            // because that callback is independent.
+                            clicked => {
+                                if root.menu-open { root.stage-pending = true; }
+                            }
+                            double-clicked => {
+                                root.stage-pending = false;
+                                root.best-size();
+                            }
+                        }
                         // Not behind the add-device card: dots through its glass read as noise.
                         if root.dots-on: Rectangle {
                             for t in root.dots-tiles: Image {
@@ -3249,7 +3559,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     // Phone buttons only while a phone is mirrored (not on Home or a setup screen).
-                    if !root.adding && ((root.on-android && root.android-phase == "streaming")
+                    if !root.adding && !root.immersive && ((root.on-android && root.android-phase == "streaming")
                         || (root.screen == "apple" && root.phase == "streaming" && root.mode-active != "usbdirect")): BottomBar {
                         compact: root.compact-bar;
                         android: root.on-android;
@@ -3321,6 +3631,13 @@ export component AppWindow inherits Window {
             width: parent.width;
             height: parent.height;
             border-radius: root.edge ? 0px : 12px;
+            passthrough: root.sheet-passthrough;
+            show-remember: root.sheet-remember-visible;
+            remember <=> root.sheet-remember;
+            changed card-x => { root.sheet-card-x = self.card-x; }
+            changed card-y => { root.sheet-card-y = self.card-y; }
+            changed card-w => { root.sheet-card-w = self.card-w; }
+            changed card-h => { root.sheet-card-h = self.card-h; }
             title: root.sheet-title;
             body: root.sheet-body;
             ok: root.sheet-ok;
@@ -3480,6 +3797,28 @@ export component AppWindow inherits Window {
             height: 36px;
             border-radius: 12px;
             toastT := Text { text: root.toast; font-size: 12.5px; color: Theme.text; }
+        }
+        // Full screen has no header row to hold the rail, so the same rail
+        // floats over the picture and slides in when the pointer reaches the
+        // left edge. Rust sets rail-peek from the cursor: the pointer sits over
+        // the native picture window, which Slint never sees.
+        if root.fullscreen && !root.immersive: ControlRail {
+            x: root.rail-peek ? 8px : -64px;
+            y: 8px;
+            height: 340px;
+            live:
+                (root.screen == "apple" && root.phase == "streaming")
+                || (root.on-android && root.android-phase == "streaming");
+            busy:
+                (root.screen == "apple" && (root.phase == "connecting" || root.phase == "activating"))
+                || (root.on-android && (root.android-phase == "connecting" || root.android-phase == "activating"));
+            muted: root.muted;
+            settings-open: root.settings-open;
+            menu-open: root.menu-open;
+            fullscreen: root.fullscreen;
+            fit: root.prefs.fit;
+            act(a) => { root.rail-act(a); }
+            animate x { duration: 170ms; easing: ease-out; }
         }
     }
 }

@@ -25,3 +25,7 @@ ZenshiroDev/resources/third_party/platform-tools/
 
 # Rust build output (Cargo workspace at the root)
 /target/
+
+# Local scratch: PR bundling (gh binaries, generated patches, review logs).
+# 55 MB of one-off tooling, not part of the project.
+/.workbuddy/pr-work/

@@ -117,6 +117,8 @@ enum CopyJob {
         phone: FileArgs,
         local: PathBuf,
         dir: String,
+        /// A dropped folder: sent as a tree, keeping its structure.
+        tree: bool,
     },
 }
 
@@ -137,6 +139,8 @@ struct State {
     phone: Option<FileArgs>,
     path: String,
     entries: Vec<Entry>,
+    /// Starred folders, shown at the top of the left rail (persisted to JSON).
+    favorites: Vec<PlaceRow>,
     hidden: bool,
     /// Bumped on every listing request; a late answer for an older folder is dropped.
     gen: u64,
@@ -149,6 +153,7 @@ thread_local! {
             phone: None,
             path: String::new(),
             entries: Vec::new(),
+            favorites: Vec::new(),
             hidden: false,
             gen: 0,
             copier: None,
@@ -163,16 +168,21 @@ fn show_entries(ui: &AppWindow) {
     let rows: Vec<FileRow> = ST.with_borrow(|s| {
         s.entries
             .iter()
-            .map(|e| FileRow {
-                name: e.name.clone().into(),
-                size: if e.is_dir() {
-                    "".into()
-                } else {
-                    size_text(e.size).into()
-                },
-                date: date_text(e.mtime).into(),
-                dir: e.is_dir(),
-                icon: icon_for(e).into(),
+            .map(|e| {
+                let full = browse::join(&s.path, &e.name);
+                let fav = s.favorites.iter().any(|f| f.path.as_str() == full);
+                FileRow {
+                    name: e.name.clone().into(),
+                    size: if e.is_dir() {
+                        "".into()
+                    } else {
+                        size_text(e.size).into()
+                    },
+                    date: date_text(e.mtime).into(),
+                    dir: e.is_dir(),
+                    icon: icon_for(e).into(),
+                    favorite: fav,
+                }
             })
             .collect()
     });
@@ -223,6 +233,47 @@ fn current_path() -> String {
     ST.with_borrow(|s| s.path.clone())
 }
 
+/// Favorites are kept next to the prefs so they survive a restart.
+fn favorites_path() -> Option<PathBuf> {
+    zenlink_core::app_data_dir().map(|d| d.join("favorites.json"))
+}
+
+fn load_favorites() -> Vec<PlaceRow> {
+    let Some(path) = favorites_path() else { return Vec::new() };
+    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Vec::new() };
+    let Some(arr) = v.as_array() else { return Vec::new() };
+    arr.iter()
+        .filter_map(|r| {
+            let label = r.get("label")?.as_str()?;
+            let path = r.get("path")?.as_str()?;
+            Some(PlaceRow {
+                label: label.into(),
+                path: path.into(),
+                icon: "\u{E8B7}".into(),
+                favorite: true,
+            })
+        })
+        .collect()
+}
+
+fn save_favorites(list: &[PlaceRow]) {
+    let Some(path) = favorites_path() else { return };
+    let arr: Vec<serde_json::Value> = list
+        .iter()
+        .map(|r| serde_json::json!({ "label": r.label.as_str(), "path": r.path.as_str() }))
+        .collect();
+    let body = serde_json::to_vec_pretty(&serde_json::Value::Array(arr)).unwrap_or_default();
+    let _ = std::fs::write(path, body);
+}
+
+/// Pushes the current favorites into the Slint global and repaints the rows.
+fn refresh_favorites(ui: &AppWindow) {
+    let favs = ST.with_borrow(|s| s.favorites.clone());
+    ui.global::<Files>().set_favorites(ModelRc::from(Rc::new(VecModel::from(favs))));
+    show_entries(ui);
+}
+
 fn notice(ui: &AppWindow, text: String) {
     ui.global::<Files>().set_notice(text.into());
 }
@@ -264,9 +315,14 @@ fn start_copier(ui: &AppWindow) -> Sender<CopyJob> {
             QUEUED.fetch_sub(1, Ordering::Relaxed);
             CANCEL.store(false, Ordering::Relaxed);
             let label = job.label();
-            let total = match &job {
+            let mut total = match &job {
                 CopyJob::Pull { size, .. } => *size,
-                CopyJob::Push { local, .. } => std::fs::metadata(local).map_or(0, |m| m.len()),
+                CopyJob::Push { local, tree: false, .. } => {
+                    std::fs::metadata(local).map_or(0, |m| m.len())
+                }
+                // A folder's size is only known once it has been walked, so the
+                // bar starts indeterminate and the first report fixes it.
+                CopyJob::Push { tree: true, .. } => 0,
             };
             {
                 let weak = weak.clone();
@@ -283,8 +339,10 @@ fn start_copier(ui: &AppWindow) -> Sender<CopyJob> {
                 });
             }
             let mut last = Instant::now();
-            let mut progress = |done: u64| {
-                if total == 0 || last.elapsed() < Duration::from_millis(80) {
+            // `total` is 0 for a folder whose size is not known yet; the tree
+            // callback replaces it with the real figure and turns on progress.
+            let mut report = |done: u64, total: u64, force: bool| {
+                if total == 0 || (!force && last.elapsed() < Duration::from_millis(80)) {
                     return;
                 }
                 last = Instant::now();
@@ -296,6 +354,7 @@ fn start_copier(ui: &AppWindow) -> Sender<CopyJob> {
                     }
                 });
             };
+            let mut progress = |done: u64| report(done, total, false);
             let result: Result<(String, Option<PathBuf>, bool), CopyError> = match &job {
                 CopyJob::Pull {
                     phone,
@@ -318,9 +377,47 @@ fn start_copier(ui: &AppWindow) -> Sender<CopyJob> {
                         })
                         .map(|p| (label.clone(), Some(p), *open))
                 }
-                CopyJob::Push { phone, local, dir } => {
+                CopyJob::Push {
+                    phone,
+                    local,
+                    dir,
+                    tree: false,
+                } => {
                     browse::push(&client, &phone.target(), local, dir, &mut progress, &CANCEL)
                         .map(|name| (name, None, false))
+                }
+                CopyJob::Push {
+                    phone,
+                    local,
+                    dir,
+                    tree: true,
+                } => {
+                    // The tree reports its own total: it is only known after
+                    // the walk, so it cannot come from the job.
+                    let mut tree_progress = |done: u64, whole: u64| {
+                        total = whole;
+                        report(done, whole, done == whole);
+                    };
+                    browse::push_tree(
+                        &client,
+                        &phone.target(),
+                        local,
+                        dir,
+                        &mut tree_progress,
+                        &CANCEL,
+                    )
+                    .map(|(name, sent, skipped)| {
+                        if !skipped.is_empty() {
+                            log::warn!(
+                                "files: sent {sent} files to {name}, skipped {} unusable name(s)",
+                                skipped.len()
+                            );
+                        }
+                        // The notice shows this text, so a folder says how much
+                        // went over instead of repeating its name.
+                        let what = trf!("{name} ({n} files)", name = name, n = sent);
+                        (what, None, false)
+                    })
                 }
             };
             let refresh = matches!(job, CopyJob::Push { .. });
@@ -487,10 +584,15 @@ pub fn install(ui: &AppWindow) {
                 label: (*label).into(),
                 path: (*path).into(),
                 icon: icon.into(),
+                favorite: false,
             }
         })
         .collect();
     f.set_places(ModelRc::from(Rc::new(VecModel::from(places))));
+    // Load starred folders and show them in the left rail.
+    let favs = load_favorites();
+    ST.with_borrow_mut(|s| s.favorites = favs.clone());
+    f.set_favorites(ModelRc::from(Rc::new(VecModel::from(favs))));
     let tx = start_copier(ui);
     ST.with_borrow_mut(|s| s.copier = Some(tx));
 
@@ -577,6 +679,44 @@ pub fn install(ui: &AppWindow) {
             open_on_pc(&dir);
         }
     });
+    let weak = ui.as_weak();
+    f.on_toggle_favorite(move |i| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Some((_, path, e)) = entry_at(i) else { return };
+        let label = e.name.clone();
+        let added = ST.with_borrow_mut(|s| {
+            if let Some(pos) = s.favorites.iter().position(|f| f.path.as_str() == path) {
+                s.favorites.remove(pos);
+                false
+            } else {
+                s.favorites.push(PlaceRow {
+                    label: label.into(),
+                    path: path.clone().into(),
+                    icon: "\u{E8B7}".into(),
+                    favorite: true,
+                });
+                true
+            }
+        });
+        ST.with_borrow(|s| save_favorites(&s.favorites));
+        notice(&ui, i18n::tr(if added { "Favorite added" } else { "Favorite removed" }));
+        refresh_favorites(&ui);
+    });
+    let weak = ui.as_weak();
+    f.on_remove_favorite(move |path| {
+        let Some(ui) = weak.upgrade() else { return };
+        ST.with_borrow_mut(|s| {
+            s.favorites.retain(|f| f.path.as_str() != path.as_str());
+            save_favorites(&s.favorites);
+        });
+        refresh_favorites(&ui);
+    });
+}
+
+/// The serial of the phone the drawer is browsing, if it has one. Used by the
+/// device menu's Files list to highlight the phone the files belong to.
+pub fn phone_serial() -> Option<String> {
+    ST.with_borrow(|s| s.phone.as_ref().map(|p| p.serial.clone()))
 }
 
 /// Shows `phone` in the drawer: a new phone starts at `/sdcard`, the same
@@ -598,8 +738,9 @@ pub fn show(ui: &AppWindow, phone: FileArgs) {
     go(ui, "/sdcard".into());
 }
 
-/// A file dropped on the window while the drawer shows a phone: it goes to
-/// the open folder. False when the drawer is closed (filedrop handles it).
+/// A file or folder dropped on the window while the drawer shows a phone: it
+/// goes to the open folder. False when the drawer is closed (filedrop handles
+/// it).
 pub fn dropped(ui: &AppWindow, path: &Path) -> bool {
     if !ui.get_drawer_files() {
         return false;
@@ -607,14 +748,22 @@ pub fn dropped(ui: &AppWindow, path: &Path) -> bool {
     let Some(phone) = ST.with_borrow(|s| s.phone.clone()) else {
         return false;
     };
-    if path.is_file() {
+    if path.is_dir() {
         enqueue(CopyJob::Push {
             phone,
             local: path.to_path_buf(),
             dir: current_path(),
+            tree: true,
+        });
+    } else if path.is_file() {
+        enqueue(CopyJob::Push {
+            phone,
+            local: path.to_path_buf(),
+            dir: current_path(),
+            tree: false,
         });
     } else {
-        notice(ui, i18n::tr("Folders cannot be sent yet: drop the files."));
+        notice(ui, i18n::tr("That item cannot be sent."));
     }
     true
 }

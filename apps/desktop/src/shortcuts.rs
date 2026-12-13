@@ -25,6 +25,8 @@ pub enum Shortcut {
     CopyText,
     /// Alt+R: forget the copied-text history (the next Alt+C starts over).
     ClearText,
+    /// Alt+O: turn the phone's screen off while mirroring (scrcpy's Ctrl+O).
+    ScreenOff,
     /// Apple Driver mode actions (`/api/keyboard/action`).
     Apple(&'static str),
     /// Android buttons (`android::Shared::action`).
@@ -68,6 +70,9 @@ pub fn route(
             ('q', false) => Some(Shortcut::Android("control-center")),
             ('s', true) => Some(Shortcut::Android("switcher")),
             ('r', _) => Some(Shortcut::ClearText),
+            // scrcpy turns the screen off with Ctrl+O; this app keeps its own
+            // shortcuts on Alt, so Alt+O (Android only: no such channel on iOS).
+            ('o', _) => Some(Shortcut::ScreenOff),
             (UP, true) => Some(Shortcut::Android("vol-up")),
             (DOWN, true) => Some(Shortcut::Android("vol-down")),
             _ => None,

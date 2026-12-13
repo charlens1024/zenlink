@@ -75,6 +75,9 @@ struct Inner {
     /// Latest resize request (a copy of `resized.0`), read by the render
     /// thread while it holds the ring lock (no lock-order inversion).
     resize_asked: std::sync::atomic::AtomicU64,
+    /// When the swap chain was last rebuilt for a size change. Lives here and
+    /// not in the render loop, because rebuilding ends that loop iteration.
+    last_resize: Mutex<Option<std::time::Instant>>,
     /// Picture snapshot (Alt+C, text from the screen): asked by `snapshot`,
     /// filled by the render thread from the picture it just drew.
     snap_asked: AtomicBool,
@@ -421,6 +424,7 @@ impl VideoView {
             resized: Mutex::new((0, 0)),
             resized_cv: Condvar::new(),
             resize_asked: std::sync::atomic::AtomicU64::new(0),
+            last_resize: Mutex::new(None),
             snap_asked: AtomicBool::new(false),
             snap: Mutex::new(None),
             snap_cv: Condvar::new(),
@@ -509,7 +513,20 @@ impl VideoView {
         }
         drop(last);
         if size_changed && visible {
-            self.wait_resized();
+            // Do not block the UI thread on the handshake while the window is
+            // minimised: the render thread idles then (it has no client area
+            // to present to, see `render_session`), so the wait could only
+            // time out - every frame, which freezes the window that the
+            // taskbar click is trying to restore.
+            let root = unsafe { GetAncestor(HWND(self.inner.hwnd as _), GA_ROOT) };
+            let shown = unsafe {
+                !root.is_invalid()
+                    && !IsIconic(root).as_bool()
+                    && IsWindowVisible(root).as_bool()
+            };
+            if shown {
+                self.wait_resized();
+            }
         }
     }
 
@@ -970,7 +987,10 @@ fn render_loop(inner: &Inner) -> Result<()> {
     let mut errors = 0u32;
     while !inner.stop_render.load(Relaxed) {
         match render_session(inner) {
-            Ok(()) => return Ok(()),
+            Ok(SessionEnd::Stopped) => return Ok(()),
+            // The window changed size: build a fresh swap chain instead of
+            // resizing the old one (see the resize branch in `render_session`).
+            Ok(SessionEnd::Resize) => continue,
             Err(e) => {
                 errors += 1;
                 if errors <= 20 || errors.is_multiple_of(100) {
@@ -983,12 +1003,25 @@ fn render_loop(inner: &Inner) -> Result<()> {
     Ok(())
 }
 
-fn render_session(inner: &Inner) -> Result<()> {
+/// Why a render session ended.
+enum SessionEnd {
+    /// The view is shutting down.
+    Stopped,
+    /// The window is a different size: the swap chain has to be built again.
+    Resize,
+}
+
+fn render_session(inner: &Inner) -> Result<SessionEnd> {
     let gpu = &inner.gpu;
     let hwnd = HWND(inner.hwnd as _);
     unsafe {
         let factory: IDXGIFactory2 = CreateDXGIFactory1()?;
-        let (mut cw, mut ch) = (16u32, 16u32);
+        // Start at the window's real size: creating a placeholder and resizing
+        // it straight away would be one more trip through the driver's resize
+        // path, which is where the AMD UMD has been seen to fault.
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let (cw, ch) = (client.right.max(1) as u32, client.bottom.max(1) as u32);
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: cw,
             Height: ch,
@@ -1054,21 +1087,57 @@ fn render_session(inner: &Inner) -> Result<()> {
             // Size changes asked for up to now (read before the size, so a
             // newer one is not reported as shown).
             let asked = inner.resized.lock().unwrap().0;
+            // Acknowledge a pending resize without touching the swap chain, so
+            // the UI thread on the other side of the handshake does not have
+            // to wait out its timeout (see `wait_resized`).
+            let ack = || {
+                let mut g = inner.resized.lock().unwrap();
+                if g.1 < asked {
+                    g.1 = asked;
+                    inner.resized_cv.notify_all();
+                }
+            };
+            // A minimised window has no client area to present to, and Windows
+            // reports a moving client size while it restores (the taskbar
+            // animation). Acting on that rebuilds the swap chain on every
+            // click, at the exact moment the picture has no surface - the
+            // driver's resize path, where the AMD UMD has faulted
+            // (0xc0000005 in amdxx64.dll). Idle instead.
+            let root = GetAncestor(hwnd, GA_ROOT);
+            if !root.is_invalid() && IsIconic(root).as_bool() {
+                ack();
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                continue;
+            }
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let (nw, nh) = (rc.right.max(1) as u32, rc.bottom.max(1) as u32);
+            // An empty client rect (hidden, or between two restore frames)
+            // would otherwise become a 1x1 swap chain below: creating and
+            // throwing those away through the restore is the same driver path.
+            if rc.right <= 0 || rc.bottom <= 0 {
+                ack();
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                continue;
+            }
+            let (nw, nh) = (rc.right as u32, rc.bottom as u32);
             if (nw, nh) != (cw, ch) {
-                proc_ = None;
-                sc.ResizeBuffers(
-                    0,
-                    nw,
-                    nh,
-                    DXGI_FORMAT_UNKNOWN,
-                    DXGI_SWAP_CHAIN_FLAG(desc.Flags as i32),
-                )
-                .inspect_err(|e| log::error!("resize {nw}x{nh}: {e}"))?;
-                (cw, ch) = (nw, nh);
-                shown_seq = u64::MAX;
+                // A window drag reports a new client size every frame, and one
+                // ResizeBuffers per frame is what the AMD driver faulted on
+                // (0xc0000005 in amdxx64.dll, the same offset 13 times in two
+                // days). Build a new swap chain at the new size instead of
+                // resizing this one, at most ten times a second so a drag
+                // cannot starve the picture.
+                let now = std::time::Instant::now();
+                {
+                    let mut last = inner.last_resize.lock().unwrap();
+                    if last.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(100)) {
+                        drop(last);
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    *last = Some(now);
+                }
+                return Ok(SessionEnd::Resize);
             }
             if !IsWindowVisible(hwnd).as_bool() {
                 std::thread::sleep(std::time::Duration::from_millis(30));
@@ -1266,7 +1335,7 @@ fn render_session(inner: &Inner) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(SessionEnd::Stopped)
 }
 
 /// TikTok LIVE Studio's Game Capture only takes a swap chain that presents to the window
@@ -1303,13 +1372,29 @@ unsafe fn present_capture(
             };
             let sc = factory.CreateSwapChainForHwnd(&gpu.device, hwnd, &desc, None, None)?;
             *cap = Some(Capture { sc, size: (ow, oh), proc_: None });
-        }
-        let c = cap.as_mut().unwrap();
-        if c.size != (ow, oh) {
+        } else if cap.as_ref().is_some_and(|c| c.size != (ow, oh)) {
+            // The copy only exists for OBS / TikTok LIVE Studio Game Capture.
+            // Rebuilding this swap chain mid-restore is the same driver call
+            // the main picture avoids (see the resize branch in
+            // `render_session`), and nothing is being captured while the
+            // window is hidden or minimised: throw the copy away instead of
+            // resizing it, and build a fresh one on the next frame.
+            // GA_ROOTOWNER, not GA_ROOT: this window is an owned popup, so
+            // GA_ROOT would answer this window instead of the main one.
+            let root = GetAncestor(hwnd, GA_ROOTOWNER);
+            let idle = hwnd.is_invalid()
+                || !IsWindowVisible(hwnd).as_bool()
+                || (!root.is_invalid() && IsIconic(root).as_bool());
+            if idle {
+                *cap = None;
+                return Ok(());
+            }
+            let c = cap.as_mut().unwrap();
             c.proc_ = None;
             c.sc.ResizeBuffers(0, ow, oh, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
             c.size = (ow, oh);
         }
+        let c = cap.as_mut().unwrap();
         if c.proc_.as_ref().map(|p| p.key) != Some((w, h, ow, oh)) {
             c.proc_ = Some(make_processor(gpu, w, h, ow, oh)?);
         }

@@ -1,8 +1,12 @@
 // v2.6 device menu: every phone ZenLink sees, on the left of the picture.
 // The selected phone opens its own sub-menu (Screen settings, Files) and
 // each phone can move to a window of its own and back.
+//
+// v2.7: two lists behind one menu (owner, 2026-12-12). Mirror picks the phone
+// on screen; Files picks the phone the drawer shows, so copying a file to the
+// second phone no longer changes which phone is mirrored.
 import { Theme, I18n } from "theme.slint";
-import { Glass, Icon, Tip } from "widgets.slint";
+import { Glass, Icon, Seg, Tip } from "widgets.slint";
 
 export struct RailDev {
     // "android" | "apple"
@@ -60,22 +64,73 @@ export component DeviceRail inherits Glass {
     // HOME: device type and mode choice, shown inside the stage.
     in property <bool> home-on;
     callback home();
+    // Puts the menu away again (same path as the sidebar button).
+    callback close();
     // The "Connect a device" page is on screen: only that item is highlighted.
     in property <bool> adding;
+    // Either "mirror" (the phone on screen) or "files" (the phone the drawer
+    // browses). Rows are shared; `selected` is supplied per list, so both
+    // phones keep their own highlight and a click only ever changes one of them.
+    in-out property <string> tab: "mirror";
+    callback tab-picked(string);
     border-radius: 22px;
     VerticalLayout {
         padding: 10px;
         spacing: 2px;
         alignment: start;
-        RailItem {
-            icon: "\u{E80F}";
-            label: I18n.t("Home");
-            on: root.home-on;
-            clicked => { root.home(); }
+        // Home keeps the row to itself; the close button sits in the corner the
+        // eye looks for in a window, instead of asking the owner to click the
+        // picture's empty edge (owner, 2026-12-13).
+        HorizontalLayout {
+            spacing: 2px;
+            RailItem {
+                horizontal-stretch: 1;
+                icon: "\u{E80F}";
+                label: I18n.t("Home");
+                on: root.home-on;
+                clicked => { root.home(); }
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 26px;
+                    height: 26px;
+                    border-radius: 13px;
+                    background: ca.has-hover ? Theme.fill : transparent;
+                    Icon { text: "\u{E711}"; font-size: 11px; color: Theme.text-2; }
+                    ca := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { Tip.shown = false; root.close(); }
+                        changed has-hover => {
+                            if self.has-hover {
+                                Tip.text = I18n.t("Hide the device menu");
+                                Tip.x = self.absolute-position.x + self.width / 2;
+                                Tip.top = self.absolute-position.y;
+                                Tip.bottom = self.absolute-position.y + self.height;
+                                Tip.shown = true;
+                            } else {
+                                Tip.shown = false;
+                            }
+                        }
+                    }
+                }
+            }
         }
         Rectangle { height: 6px; }
+        // Two lists, one rail: mirror keeps its phone, files keeps its phone.
+        // Switching here never starts or stops a mirror session.
+        Seg {
+            options: ["mirror", "files"];
+            labels: [I18n.t("Mirror"), I18n.t("Files")];
+            value <=> root.tab;
+            changed(v) => { root.tab-picked(v); }
+        }
+        Rectangle { height: 4px; }
         Text {
-            text: I18n.t("Devices");
+            // The rows mean different things per list, so the caption says which:
+            // "Devices" pick the phone on screen, "Files" pick the phone the
+            // drawer browses.
+            text: root.tab == "files" ? I18n.t("Files") : I18n.t("Devices");
             font-size: 11px;
             color: Theme.text-3;
             height: 22px;
@@ -164,17 +219,13 @@ export component DeviceRail inherits Glass {
                     }
                 }
             }
-            // Sub-menu of the selected phone.
-            if (d.selected && !root.adding) && d.state != "window": VerticalLayout {
+            // Sub-menu of the selected phone. Screen / picture settings live
+            // in the Settings panel now (as "Picture quality"); only Files stays here.
+            // In the Files list the row already *is* the drawer's phone, so the
+            // Files item would only repeat the click.
+            if (d.selected && !root.adding) && d.state != "window" && root.tab != "files": VerticalLayout {
                 padding-left: 22px;
                 spacing: 2px;
-                RailItem {
-                    icon: "\u{E7F4}";
-                    label: I18n.t("Screen");
-                    on: root.screen-on;
-                    enabled: d.kind == "android";
-                    clicked => { root.screen(); }
-                }
                 RailItem {
                     icon: "\u{E8B7}";
                     label: d.files ? I18n.t("Files") : I18n.t("Files · soon");

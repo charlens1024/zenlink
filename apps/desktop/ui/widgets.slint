@@ -299,8 +299,9 @@ export component Card inherits Glass {
     in property <color> tint-a: #f472b6;
     in property <color> tint-b: #db2777;
     property <bool> open: UiTest.info-open;
-    // Folded: only the header shows (click the title or the chevron).
-    in-out property <bool> collapsed: false;
+    // Folded by default: the settings panel opens as a scannable list of
+    // titles, and a card unfolds when its title or chevron is clicked.
+    in-out property <bool> collapsed: true;
     strong: false;
     nested: true;
     background: Theme.card;
@@ -376,17 +377,20 @@ export component Card inherits Glass {
 export component Chip inherits Rectangle {
     in property <string> icon;
     in property <string> label;
+    // Lit while what it toggles is on (e.g. the phone's screen is off): the
+    // chip has to say so without a second label.
+    in property <bool> active: false;
     callback clicked();
     height: 32px;
     border-radius: 16px;
-    background: ta.pressed ? Theme.accent-soft : ta.has-hover ? Theme.fill-hover : Theme.fill;
+    background: ta.pressed || root.active ? Theme.accent-soft : ta.has-hover ? Theme.fill-hover : Theme.fill;
     animate background { duration: 180ms; easing: ease-out; }
     transform-origin: { x: self.width / 2, y: self.height / 2 };
     transform-scale-x: ta.pressed ? 104% : 100%;
     transform-scale-y: ta.pressed ? 104% : 100%;
     animate transform-scale-x, transform-scale-y { duration: ta.pressed ? 210ms : 240ms; easing: cubic-bezier(0.34, 1.45, 0.64, 1); }
     border-width: 0.75px;
-    border-color: Theme.glass > 0.01 ? Theme.rim : Theme.line;
+    border-color: root.active ? Theme.accent.with-alpha(0.55) : Theme.glass > 0.01 ? Theme.rim : Theme.line;
     // Wide enough for icon + label (a Rectangle does not take its
     // layout's size on its own: labels overlapped the icons).
     min-width: max(36px, chipRow.min-width);
@@ -414,8 +418,8 @@ export component Chip inherits Rectangle {
         padding-right: root.label == "" ? 10px : 12px;
         spacing: 6px;
         alignment: center;
-        Icon { text: root.icon; font-size: 14px; }
-        if root.label != "": Text { text: root.label; font-size: 12.5px; color: Theme.text; vertical-alignment: center; }
+        Icon { text: root.icon; font-size: 14px; color: root.active ? Theme.accent : Theme.text; }
+        if root.label != "": Text { text: root.label; font-size: 12.5px; color: root.active ? Theme.accent : Theme.text; vertical-alignment: center; }
     }
     in property <string> tip;
     ta := TouchArea {
@@ -480,19 +484,14 @@ export component TrafficLights inherits HorizontalLayout {
     }
 }
 
-// Language picker: segments for up to 6 languages, a dropdown for more.
+// Language picker: always a drop-down. The segmented control it used to be
+// for <= 6 languages squeezed "Bahasa Indonesia" / "简体中文" into a 150px row
+// and the labels overlapped.
 export component LangPicker inherits Rectangle {
     in property <string> value;
     callback changed(string);
     height: 30px;
-    if I18n.codes.length <= 6: Seg {
-        width: root.width;
-        options: I18n.codes;
-        labels: I18n.names;
-        value: root.value;
-        changed(v) => { root.changed(v); }
-    }
-    if I18n.codes.length > 6: ComboBox {
+    ComboBox {
         width: root.width;
         height: root.height;
         model: I18n.names;

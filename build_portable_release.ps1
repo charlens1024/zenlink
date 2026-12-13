@@ -18,7 +18,10 @@ param(
     # Output folder. Default: $env:ZENLINK_OUT_DIR, else out\ in the repository root.
     [string]$Out = "",
     # Test build: Cargo profile "fast" (thin LTO, all cores). Larger exe; never for a public release.
-    [switch]$Fast
+    [switch]$Fast,
+    # Build only the self-installing single-file exe (ZenLink-v<ver>-Setup-Direct.exe).
+    # No Inno Setup, no git repository, no Manual.zip needed.
+    [switch]$DirectInstallerOnly
 )
 $ErrorActionPreference = "Stop"
 # This script lives in the repository root; all paths below are relative to it.
@@ -73,6 +76,26 @@ function Invoke-Sign([string[]]$files) {
     Write-Host "    signed $($todo.Count) file(s)" -ForegroundColor Green
 }
 if (-not $env:ZENLINK_SIGN_ARGS) { Write-Warning "ZENLINK_SIGN_ARGS not set: release files are NOT code-signed (Smart App Control may block them)." }
+
+if ($DirectInstallerOnly) {
+    Write-Host "[1/1] Building the self-installing single-file ZenLink.exe..." -ForegroundColor Magenta
+    $cargoProfile = if ($Fast) { "fast" } else { "release" }
+    $remap = "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=$env:USERPROFILE=~']"
+    $rustTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
+    $portableTarget = Join-Path $rustTarget "portable"
+    & cargo build --profile $cargoProfile --manifest-path Cargo.toml -p zenlink-app --features portable --target-dir $portableTarget --config $remap
+    if ($LASTEXITCODE) { throw "cargo (portable) failed" }
+    $portableExe = Join-Path $release "ZenLink-v$Version-Portable.exe"
+    $directExe = Join-Path $release "ZenLink-v$Version-Setup-Direct.exe"
+    Copy-Item (Join-Path $portableTarget "$cargoProfile\ZenLink.exe") $portableExe
+    Copy-Item $portableExe $directExe
+    Invoke-Sign $portableExe, $directExe
+    Get-ChildItem $release | ForEach-Object {
+        "{0,-45} {1,8:N1} MB" -f $_.Name, ($_.Length / 1MB)
+    }
+    Write-Host "Done: $release" -ForegroundColor Green
+    return
+}
 
 Write-Host "[1/3] Building ZenLink.exe..." -ForegroundColor Magenta
 foreach ($f in "LICENSE", "README.md", "Start ZenLink.bat") {

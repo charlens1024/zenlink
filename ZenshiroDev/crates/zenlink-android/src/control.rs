@@ -107,6 +107,8 @@ pub mod keycode {
     pub const MOVE_HOME: i32 = 122;
     pub const MOVE_END: i32 = 123;
     pub const APP_SWITCH: i32 = 187;
+    /// KEYCODE_WAKEUP: lights the screen without toggling it (unlike POWER).
+    pub const WAKEUP: i32 = 224;
 }
 
 /// `KeyEvent.META_*` flags.
@@ -292,7 +294,11 @@ impl Control {
             }
             Control::SetDisplayPower(on) => {
                 w.push(TYPE_SET_DISPLAY_POWER);
-                w.push(u8::from(*on));
+                // The server takes scrcpy's display power *modes*, not a bool:
+                // 0 turns the panel off, 2 is normal. A `true` sent as 1 is not
+                // NORMAL and the server ignores it (found on a vivo X100s,
+                // 2026-12-13: the screen stayed lit).
+                w.push(if *on { 2 } else { 0 });
             }
             Control::RotateDevice => w.push(TYPE_ROTATE_DEVICE),
             Control::ResetVideo => w.push(TYPE_RESET_VIDEO),
@@ -424,6 +430,8 @@ mod tests {
         assert_eq!(Control::ExpandSettings.encode(), [6]);
         assert_eq!(Control::CollapsePanels.encode(), [7]);
         assert_eq!(Control::SetDisplayPower(false).encode(), [10, 0]);
+        // 2, not 1: the server only knows 0 (off) and 2 (normal).
+        assert_eq!(Control::SetDisplayPower(true).encode(), [10, 2]);
         assert_eq!(Control::RotateDevice.encode(), [11]);
         let tap = Control::key_tap(keycode::HOME, 0);
         assert_eq!(tap[0].encode()[1], ACTION_DOWN);

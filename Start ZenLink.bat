@@ -53,6 +53,19 @@ if not exist "%STAMP%" (
     echo checked> "%STAMP%"
 )
 start "" "%NEXT%"
+rem A second start only brings the running window forward (ZenLink is one
+rem instance per user), and a failed start closes this window with nothing to
+rem read. Wait a moment and check the process is really there, so a silent
+rem no-show keeps the window open with a message instead of flashing away.
+timeout /t 3 /nobreak >nul
+tasklist /fi "imagename eq ZenLink.exe" 2>nul | find /i "ZenLink.exe" >nul
+if errorlevel 1 (
+    echo.
+    echo ZenLink did not start.
+    echo Run this again; if it keeps happening, send the newest file from
+    echo %LOCALAPPDATA%\ZenLink-Next\logs
+    pause
+)
 exit /b 0
 
 :build_next

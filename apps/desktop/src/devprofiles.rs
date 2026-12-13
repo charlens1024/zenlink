@@ -16,9 +16,7 @@ fn path() -> Option<std::path::PathBuf> {
         s.push(".devices.json");
         return Some(s.into());
     }
-    let base = std::env::var_os("APPDATA")?;
-    let dir = zenlink_core::data_dir_in(std::path::Path::new(&base));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = zenlink_core::app_data_dir()?;
     Some(dir.join("android-devices.json"))
 }
 
@@ -44,6 +42,7 @@ const MAX_SIZES: &[&str] = &["1280", "1920", "2560", "0"];
 const FPS: &[&str] = &["30", "60", "90", "120", "144"];
 const BITRATES: &[&str] = &["4", "8", "16", "24", "40"];
 const CODECS: &[&str] = &["auto", "h264", "h265"];
+const ROTATIONS: &[&str] = &["auto", "0", "90", "180", "270"];
 
 fn pick(v: &Value, key: &str, allowed: &[&str], default: &str) -> String {
     v.get(key)
@@ -114,6 +113,7 @@ pub fn from_value(v: &Value) -> Store {
             matching(&picture)
         };
         e.picture = picture;
+        e.rotation = pick(d, "rotation", ROTATIONS, "auto");
         e.last_good = last_good;
     }
     store
@@ -128,6 +128,7 @@ pub fn to_value(s: &Store) -> Value {
                 "key": d.key, "nickname": d.nickname, "name": d.name,
                 "manufacturer": d.manufacturer, "model": d.model, "android": d.android,
                 "connection": d.connection, "profile": d.profile.as_str(),
+                "rotation": d.rotation,
                 "picture": {
                     "maxSize": d.picture.max_size, "fps": d.picture.fps,
                     "bitrate": d.picture.bitrate, "codec": d.picture.codec,
@@ -144,8 +145,7 @@ pub fn to_value(s: &Store) -> Value {
 }
 
 /// The picture part of the window prefs.
-pub fn picture_of(p: &Prefs) -> Picture {
-    Picture {
+pub fn picture_of(p: &Prefs) -> Picture {    Picture {
         max_size: p.android_max_size.to_string(),
         fps: p.android_fps.to_string(),
         bitrate: p.android_bitrate.to_string(),
@@ -162,6 +162,10 @@ pub fn apply(p: &mut Prefs, d: &DeviceProfile) {
     p.android_bitrate = d.picture.bitrate.as_str().into();
     p.android_codec = d.picture.codec.as_str().into();
     p.android_encoder = d.picture.encoder.as_str().into();
+    p.android_rotation = match d.rotation.as_str() {
+        r @ ("0" | "90" | "180" | "270") => r.into(),
+        _ => "auto".into(),
+    };
 }
 
 /// Profile logic after a Settings change: picking a profile fills in its
@@ -212,6 +216,51 @@ mod tests {
         e.set_picture(pic);
         let back = from_value(&to_value(&s));
         assert_eq!(back, s);
+    }
+
+    /// Each phone keeps its own angle: an upside-down encoder is corrected on
+    /// that phone only, so the setting has to survive the JSON round trip.
+    #[test]
+    fn per_device_rotation_round_trips_and_rejects_junk() {
+        let mut s = Store::default();
+        s.entry("android/INVERTED").rotation = "180".into();
+        s.entry("android/OTHER").rotation = "90".into();
+        let back = from_value(&to_value(&s));
+        assert_eq!(back.get("android/INVERTED").unwrap().rotation, "180");
+        assert_eq!(back.get("android/OTHER").unwrap().rotation, "90");
+
+        // A new device starts at auto.
+        assert_eq!(s.entry("android/FRESH").rotation, "auto");
+
+        // Anything else is dropped instead of reaching the renderer.
+        let v = json!({ "devices": [
+            { "key": "android/A", "rotation": "45" },
+            { "key": "android/B", "rotation": "180deg" },
+            { "key": "android/C", "rotation": 180 },
+            { "key": "android/D", "rotation": "270" },
+        ]});
+        let s = from_value(&v);
+        assert_eq!(s.get("android/A").unwrap().rotation, "auto");
+        assert_eq!(s.get("android/B").unwrap().rotation, "auto");
+        assert_eq!(s.get("android/C").unwrap().rotation, "auto");
+        assert_eq!(s.get("android/D").unwrap().rotation, "270");
+    }
+
+    /// The angle applies to the phone it was set for, and only that one.
+    #[test]
+    fn apply_puts_the_devices_own_rotation_into_the_prefs() {
+        let mut p = crate::prefs::defaults();
+        let mut d = DeviceProfile::new("android/X");
+        d.rotation = "180".into();
+        apply(&mut p, &d);
+        assert_eq!(p.android_rotation.as_str(), "180");
+        // The Apple picture angle is a different setting and stays untouched.
+        assert_eq!(p.rotation.as_str(), "auto");
+
+        // A stored value that is not allowed falls back to auto.
+        d.rotation = "sideways".into();
+        apply(&mut p, &d);
+        assert_eq!(p.android_rotation.as_str(), "auto");
     }
 
     #[test]

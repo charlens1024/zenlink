@@ -14,12 +14,16 @@ export struct FileRow {
     dir: bool,
     // Segoe icon code point for the kind (folder, picture, video, ...).
     icon: string,
+    // Whether this entry is in the favorites list.
+    favorite: bool,
 }
 
 export struct PlaceRow {
     label: string,
     path: string,
     icon: string,
+    // Favorites are shown under a "Favorites" heading and can be removed.
+    favorite: bool,
 }
 
 component FileLine inherits Rectangle {
@@ -27,6 +31,7 @@ component FileLine inherits Rectangle {
     in property <bool> selected;
     callback pick();
     callback open();
+    callback favorite();
     height: 40px;
     border-radius: 9px;
     background: selected ? Theme.accent-soft : ta.has-hover ? Theme.fill : transparent;
@@ -63,12 +68,30 @@ component FileLine inherits Rectangle {
                 overflow: elide;
             }
         }
+        // Favorite star: filled when saved, outline otherwise.
+        Rectangle {
+            width: 24px;
+            height: 24px;
+            border-radius: 12px;
+            background: fa.has-hover ? Theme.fill-hover : transparent;
+            Icon {
+                text: item.favorite ? "\u{E735}" : "\u{E734}";
+                font-size: 14px;
+                color: item.favorite ? #f5b400 : Theme.text-3;
+            }
+            fa := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.favorite(); }
+            }
+        }
     }
 }
 
 export global Files {
     in property <string> device;
     in property <[PlaceRow]> places;
+    // User-pinned folders, shown above the built-in places in the left rail.
+    in property <[PlaceRow]> favorites;
     in property <string> path;
     in property <[FileRow]> rows;
     // "loading", "ready", "error"
@@ -92,6 +115,9 @@ export global Files {
     callback cancel-job();
     callback show-hidden(bool);
     callback open-downloads();
+    // Toggle the selected file/folder in the favorites list shown in the left rail.
+    callback toggle-favorite(int);
+    callback remove-favorite(string);
 }
 
 export component FilePane inherits Glass {
@@ -163,11 +189,56 @@ export component FilePane inherits Glass {
                         overflow: elide;
                     }
                     Rectangle { height: 8px; }
-                    for p in Files.places: Rectangle {
+                    // Favorites (starred files/folders) first, pinned to the rail.
+                    Text {
+                        text: I18n.t("Favorites");
+                        font-size: 10.5px;
+                        color: Theme.text-3;
+                        height: 18px;
+                        vertical-alignment: center;
+                    }
+                    if Files.favorites.length == 0: Text {
+                        text: I18n.t("Star a file to pin it here");
+                        font-size: 10.5px;
+                        color: Theme.text-3;
+                        wrap: word-wrap;
+                    }
+                    for p in Files.favorites: Rectangle {
                         height: 32px;
                         border-radius: 9px;
                         background: Files.path == p.path ? Theme.accent-soft : pa.has-hover ? Theme.fill : transparent;
                         pa := TouchArea { mouse-cursor: pointer; clicked => { Files.go(p.path); } }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 6px;
+                            spacing: 8px;
+                            Icon { width: 18px; text: "\u{E735}"; font-size: 13px; color: Files.path == p.path ? Theme.accent : #f5b400; }
+                            Text {
+                                text: p.label;
+                                font-size: 12.5px;
+                                color: Files.path == p.path ? Theme.accent : Theme.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            Rectangle {
+                                width: 18px;
+                                height: 18px;
+                                Icon { text: "\u{E711}"; font-size: 10px; color: Theme.text-3; }
+                                fra := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { Files.remove-favorite(p.path); }
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { height: 6px; }
+                    // Built-in places.
+                    for p in Files.places: Rectangle {
+                        height: 32px;
+                        border-radius: 9px;
+                        background: Files.path == p.path ? Theme.accent-soft : pb.has-hover ? Theme.fill : transparent;
+                        pb := TouchArea { mouse-cursor: pointer; clicked => { Files.go(p.path); } }
                         HorizontalLayout {
                             padding-left: 8px;
                             spacing: 8px;
@@ -178,6 +249,7 @@ export component FilePane inherits Glass {
                                 color: Files.path == p.path ? Theme.accent : Theme.text;
                                 vertical-alignment: center;
                                 overflow: elide;
+                                horizontal-stretch: 1;
                             }
                         }
                     }
@@ -216,6 +288,7 @@ export component FilePane inherits Glass {
                             selected: Files.selected == i;
                             pick => { Files.selected = i; }
                             open => { Files.open-row(i); }
+                            favorite => { Files.toggle-favorite(i); }
                         }
                     }
                 }

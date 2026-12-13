@@ -442,6 +442,46 @@ pub fn check_server(client: &AdbClient, expected: u32) -> ServerStatus {
     }
 }
 
+/// A folder to hand over as TMP/TEMP for `adb`, or `None` to inherit ours.
+///
+/// `adb` opens `%TEMP%\adb.log` *before* it starts the daemon and aborts with a
+/// fail-fast crash (`0xc0000409` in `ucrtbase.dll`) when that file cannot be
+/// created. Two things break it on Windows:
+///
+/// * an older server still holds the file — cured by a folder keyed on our own
+///   process id;
+/// * endpoint protection refuses a write that crosses volumes (seen on this
+///   machine with Lenovo Anti-Virus / Huorong: `adb` living on `F:` cannot
+///   create `%TEMP%\adb.log` on `C:`, while the very same call succeeds once
+///   the program and the temp folder share a volume).
+///
+/// So the first candidate is a `tmp` folder beside `adb.exe` itself: same
+/// volume by construction, and it keeps the log next to the tool that wrote it.
+/// Every candidate is probed with a real create before it is offered.
+fn adb_temp_dir(adb: &Path) -> Option<std::path::PathBuf> {
+    let base = std::env::temp_dir();
+    let mut candidates: Vec<std::path::PathBuf> = Vec::with_capacity(3);
+    if let Some(dir) = adb.parent() {
+        candidates.push(dir.join("tmp"));
+    }
+    candidates.push(base.join(format!("ZenLink-adb-{}", std::process::id())));
+    candidates.push(base.join("ZenLink-adb"));
+    candidates.into_iter().find(|d| adb_tmp_usable(d))
+}
+
+/// True when `dir` can be created *and* an `adb.log` can be opened inside it.
+fn adb_tmp_usable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let log = dir.join("adb.log");
+    if log.exists() {
+        // A log held open by a live server cannot be reused; test for that.
+        return std::fs::OpenOptions::new().append(true).open(&log).is_ok();
+    }
+    std::fs::File::create(&log).is_ok()
+}
+
 /// Starts the bundled `adb` server (`adb start-server`), without a console window.
 ///
 /// Call it only after [`check_server`] returned [`ServerStatus::NotRunning`].
@@ -451,6 +491,10 @@ pub fn start_server(adb: &Path, port: u16) -> io::Result<std::process::ExitStatu
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // See adb_temp_dir: without a writable adb.log the daemon never starts.
+    if let Some(tmp) = adb_temp_dir(adb) {
+        cmd.env("TMP", &tmp).env("TEMP", &tmp);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

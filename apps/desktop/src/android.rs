@@ -189,6 +189,41 @@ impl Shared {
         }
     }
 
+    /// Turns the phone's panel off (or on) while mirroring goes on: the picture
+    /// and every injected tap keep working, the phone just stops glowing. This
+    /// is scrcpy's Ctrl+O -- the same control message its server handles.
+    ///
+    /// The panel going dark must not let the device sleep: power down the
+    /// display and Android's own screen timeout starts counting, the picture
+    /// stops a few seconds later. scrcpy pairs its "turn screen off" with
+    /// "stay awake" for the same reason. Turning it back on is mandatory before
+    /// the session ends (see `main::screen_off_restore`).
+    pub fn set_screen_off(&self, off: bool) {
+        self.shell_bg(if off {
+            "svc power stayon true"
+        } else {
+            "svc power stayon false"
+        });
+        self.send(&[Control::SetDisplayPower(!off)]);
+        if !off {
+            // Lights the panel again even if the device fell asleep meanwhile.
+            self.send(&Control::key_tap(keycode::WAKEUP, 0));
+        }
+    }
+
+    /// Runs a short shell command in the background: an adb round trip is fast
+    /// but not free, and this is called from the UI thread.
+    fn shell_bg(&self, cmd: &'static str) {
+        let Some((client, serial)) = self.adb.lock().unwrap().clone() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            if let Err(e) = client.shell(&Target::Serial(&serial), cmd, 256) {
+                log::warn!("android: {cmd}: {e}");
+            }
+        });
+    }
+
     fn frame(&self) -> Option<(u16, u16)> {
         let (w, h) = (self.frame_w.load(Relaxed), self.frame_h.load(Relaxed));
         (w > 0 && h > 0).then(|| (w.min(0xffff) as u16, h.min(0xffff) as u16))

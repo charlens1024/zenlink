@@ -949,6 +949,10 @@ msgstr "縦 / 横を自動で"
 msgid "Rotation"
 msgstr "回転"
 
+#: apps/desktop/ui/app.slint:1538
+msgid "Turn the picture when a phone sends it upside down."
+msgstr "電話からの映像が上下逆に送られてくる場合に回転します。"
+
 #: apps/desktop/ui/app.slint:2247
 msgid "Record / stream in OBS"
 msgstr "OBS で録画 / 配信"
@@ -1453,6 +1457,14 @@ msgstr "専用ウィンドウに移動"
 msgid "Screen"
 msgstr "画面"
 
+#: apps/desktop/ui/devices.slint:84
+msgid "Mirror"
+msgstr "投影"
+
+#: apps/desktop/ui/devices.slint:96
+msgid "Hide the device menu"
+msgstr "デバイスメニューを閉じる"
+
 #: apps/desktop/ui/devices.slint:180
 msgid "Files"
 msgstr "ファイル"
@@ -1953,6 +1965,31 @@ msgstr "、PC 側デコーダなし"
 msgid "Start mirroring first."
 msgstr "先にミラーリングを開始してください。"
 
+#: apps/desktop/ui/app.slint
+msgid "Screen off"
+msgstr "画面オフ"
+
+#: apps/desktop/ui/app.slint
+msgid "Phone screen off — click to light it again"
+msgstr "スマホの画面はオフです — クリックで点灯"
+
+#: apps/desktop/ui/app.slint
+msgid "Turn the phone screen off (mirroring and taps keep working)"
+msgstr "スマホの画面を消す（ミラーリングと操作は継続）"
+
+#: apps/desktop/ui/app.slint
+msgid "Turning the phone screen off works with Android phones only."
+msgstr "画面オフは Android スマホのみ対応です。"
+
+#: apps/desktop/ui/app.slint
+msgid "Phone screen off — the picture and taps keep working (Alt+O)"
+msgstr "スマホの画面をオフにしました — 映像と操作は継続します（Alt+O）"
+
+#: apps/desktop/ui/app.slint
+msgid "Phone screen on (Alt+O)"
+msgstr "スマホの画面を点灯しました（Alt+O）"
+
+
 #: apps/desktop/src/main.rs:1916
 msgid "No picture to read yet."
 msgstr "まだ読み取る映像がありません。"
@@ -2140,6 +2177,10 @@ msgstr "注意が必要です"
 #: apps/desktop/src/main.rs:2854
 msgid "Pick a ready Android phone first."
 msgstr "先に準備のできた Android スマホを選んでください。"
+
+#: apps/desktop/src/main.rs:3019
+msgid "Files are Android only for now."
+msgstr "ファイル機能は今のところ Android のみです。"
 
 #: apps/desktop/src/main.rs:2894
 msgid "The window did not open: {e}"
@@ -2336,3 +2377,19 @@ msgstr "iPhone/iPad からまだ映像が来ていません。デバイスのロ
 #: apps/desktop/src/main.rs:5004
 msgid "sound"
 msgstr "サウンド"
+
+#. added by hand (BEST button in the toolbar)
+msgid "Best size — snap the window to the picture"
+msgstr "最適サイズ — ウィンドウを画面に合わせる"
+
+#. added by hand
+msgid "Best size follows the picture — start mirroring first."
+msgstr "最適サイズは画面に合わせて決まります — 先にミラーリングを開始してください。"
+
+#. added by hand (immersive mode button in the toolbar)
+msgid "Immersive mode — hide the left and bottom buttons"
+msgstr "イマーシブモード — 左と下のボタンを隠す"
+
+#. added by hand (header, while immersive)
+msgid "Leave immersive mode"
+msgstr "イマーシブモードを終了"

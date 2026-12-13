@@ -949,6 +949,10 @@ msgstr "自动切换竖屏 / 横屏"
 msgid "Rotation"
 msgstr "画面旋转"
 
+#: apps/desktop/ui/app.slint:1538
+msgid "Turn the picture when a phone sends it upside down."
+msgstr "手机送来的画面上下颠倒时，用它旋转画面。"
+
 #: apps/desktop/ui/app.slint:2247
 msgid "Record / stream in OBS"
 msgstr "在 OBS 中录制 / 推流"
@@ -1453,6 +1457,14 @@ msgstr "移至独立窗口"
 msgid "Screen"
 msgstr "屏幕"
 
+#: apps/desktop/ui/devices.slint:84
+msgid "Mirror"
+msgstr "投屏"
+
+#: apps/desktop/ui/devices.slint:96
+msgid "Hide the device menu"
+msgstr "收起设备菜单"
+
 #: apps/desktop/ui/devices.slint:180
 msgid "Files"
 msgstr "文件"
@@ -1953,6 +1965,31 @@ msgstr "，PC 端无对应解码器"
 msgid "Start mirroring first."
 msgstr "请先开始投屏。"
 
+#: apps/desktop/ui/app.slint
+msgid "Screen off"
+msgstr "息屏"
+
+#: apps/desktop/ui/app.slint
+msgid "Phone screen off — click to light it again"
+msgstr "手机已息屏 — 点击点亮"
+
+#: apps/desktop/ui/app.slint
+msgid "Turn the phone screen off (mirroring and taps keep working)"
+msgstr "关闭手机屏幕（投屏和操作继续可用）"
+
+#: apps/desktop/ui/app.slint
+msgid "Turning the phone screen off works with Android phones only."
+msgstr "只有 Android 手机支持关闭屏幕。"
+
+#: apps/desktop/ui/app.slint
+msgid "Phone screen off — the picture and taps keep working (Alt+O)"
+msgstr "手机已息屏 — 画面和操作继续可用（Alt+O）"
+
+#: apps/desktop/ui/app.slint
+msgid "Phone screen on (Alt+O)"
+msgstr "手机屏幕已点亮（Alt+O）"
+
+
 #: apps/desktop/src/main.rs:1916
 msgid "No picture to read yet."
 msgstr "暂无可识别的画面。"
@@ -2140,6 +2177,10 @@ msgstr "需要注意"
 #: apps/desktop/src/main.rs:2854
 msgid "Pick a ready Android phone first."
 msgstr "请先选择一台已就绪的 Android 手机。"
+
+#: apps/desktop/src/main.rs:3019
+msgid "Files are Android only for now."
+msgstr "文件功能目前仅支持 Android。"
 
 #: apps/desktop/src/main.rs:2894
 msgid "The window did not open: {e}"
@@ -2336,3 +2377,56 @@ msgstr "尚未收到来自 iPhone/iPad 的画面。请解锁设备并点击“�
 #: apps/desktop/src/main.rs:5004
 msgid "sound"
 msgstr "声音"
+
+#: apps/desktop/ui/app.slint (Picture quality / auto reconnect / favorites)
+msgid "Picture quality"
+msgstr "画质设置"
+
+msgid "Auto reconnect"
+msgstr "自动重连"
+
+msgid "Start mirroring automatically when a phone is connected over USB. Turns on when the phone is ready; needs USB debugging enabled."
+msgstr "通过 USB 连接手机后自动开始投屏。手机就绪时自动开启，需已开启 USB 调试。"
+
+msgid "Favorites"
+msgstr "收藏"
+
+msgid "Add to favorites"
+msgstr "加入收藏"
+
+msgid "Remove from favorites"
+msgstr "取消收藏"
+
+msgid "Favorite added"
+msgstr "已加入收藏"
+
+msgid "Favorite removed"
+msgstr "已取消收藏"
+
+msgid "Auto reconnect: starting mirroring…"
+msgstr "自动重连：正在开始投屏…"
+
+msgid "Star a file to pin it here"
+msgstr "点击星标将其固定到这里"
+
+msgid "Show / hide the device sidebar"
+msgstr "收起 / 展开设备侧边栏"
+
+#: apps/desktop/ui/app.slint (best size button / toast)
+msgid "Best size — snap the window to the picture"
+msgstr "最佳大小 — 窗口贴合手机画面"
+
+msgid "Best size follows the picture — start mirroring first."
+msgstr "最佳大小跟随画面 — 请先开始投屏。"
+
+#: apps/desktop/ui/app.slint (NoticeSheet)
+msgid "Don't show this again"
+msgstr "不再提示"
+
+#: apps/desktop/ui/app.slint (control rail)
+msgid "Immersive mode — hide the left and bottom buttons"
+msgstr "沉浸模式 — 隐藏左侧和底部按钮"
+
+#: apps/desktop/ui/app.slint (header, while immersive)
+msgid "Leave immersive mode"
+msgstr "退出沉浸模式"

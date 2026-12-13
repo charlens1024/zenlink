@@ -5,15 +5,37 @@ use serde_json::{json, Value};
 
 use crate::Prefs;
 
-fn path() -> Option<std::path::PathBuf> {
+/// File name inside the data folder.
+const FILE: &str = "next-prefs.json";
+
+/// Where the settings file may live, most authoritative first.
+///
+/// Normally there is exactly one: `%APPDATA%\ZenLink-Next\next-prefs.json`.
+/// When that folder refuses writes (a portable build on another volume, see
+/// [`zenlink_core::app_data_dir`]) the file is written beside the executable
+/// instead — and the old, still readable, %APPDATA% copy stays in the list so
+/// the settings the user already had are not thrown away.
+fn files() -> Vec<std::path::PathBuf> {
     // Tests use their own file so they never change the user's settings.
     if let Some(p) = std::env::var_os("ZL_PREFS") {
-        return Some(p.into());
+        return vec![p.into()];
     }
-    let base = std::env::var_os("APPDATA")?;
-    let dir = zenlink_core::data_dir_in(std::path::Path::new(&base));
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir.join("next-prefs.json"))
+    let mut out: Vec<std::path::PathBuf> = Vec::with_capacity(2);
+    if let Some(dir) = zenlink_core::app_data_dir() {
+        out.push(dir.join(FILE));
+    }
+    if let Some(base) = std::env::var_os("APPDATA") {
+        let old = zenlink_core::data_dir_in(std::path::Path::new(&base)).join(FILE);
+        if !out.contains(&old) {
+            out.push(old);
+        }
+    }
+    out
+}
+
+/// The file new settings are written to.
+fn path() -> Option<std::path::PathBuf> {
+    files().into_iter().next()
 }
 
 /// A language ZenLink has a file for that Windows lists among the user's
@@ -122,8 +144,8 @@ pub fn defaults() -> Prefs {
         glass_on: true,
         glass: 75.0,
         lens: true,
-        lang: system_lang().into(),
-        fit: "contain".into(),
+        lang: "zh_CN".into(),
+        fit: "contain".into(), // Auto-Fit: the whole device screen, nothing cropped
         fit_window: true,
         rotation: "auto".into(),
         crop_l: 0.0,
@@ -155,17 +177,50 @@ pub fn defaults() -> Prefs {
         android_codec: "auto".into(),
         android_profile: "balanced".into(),
         android_encoder: "".into(),
+        android_rotation: "auto".into(),
+        auto_reconnect: false,
+        hide_mi_input_notice: false,
         update_check: true,
         update_channel: "".into(),
     }
 }
 
 pub fn load() -> Prefs {
-    match path()
-        .and_then(|f| std::fs::read(f).ok())
-        .and_then(|b| parse(&b))
-    {
-        Some(v) => from_value(&v),
+    let files = files();
+    let primary = files.first().cloned();
+    let found = files
+        .iter()
+        .find_map(|f| std::fs::read(f).ok().and_then(|b| parse(&b)).map(|v| (f, v)));
+    match found {
+        Some((from, mut v)) => {
+            // Read from a fallback (the primary folder is not writable): save
+            // straight away so the next start reads the writable copy.
+            let mut migrated = Some(from) != primary.as_ref();
+            // One-time migration: the default view is Auto-Fit again (the whole
+            // device screen, nothing cropped). Do it once so a user who
+            // deliberately picks Edge-to-Edge later is not overridden.
+            if v.get("fitAuto").and_then(Value::as_bool) != Some(true) {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("fit".into(), Value::String("contain".into()));
+                    obj.insert("fitAuto".into(), Value::Bool(true));
+                }
+                migrated = true;
+            }
+            // One-time migration: the app opens in Simplified Chinese. A language
+            // picked in Settings afterwards is saved and wins.
+            if v.get("langZh").and_then(Value::as_bool) != Some(true) {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("lang".into(), Value::String("zh_CN".into()));
+                    obj.insert("langZh".into(), Value::Bool(true));
+                }
+                migrated = true;
+            }
+            let p = from_value(&v);
+            if migrated {
+                save(&p);
+            }
+            p
+        }
         None => defaults(),
     }
 }
@@ -223,6 +278,11 @@ pub fn from_value(v: &Value) -> Prefs {
     s(
         "rotation",
         &mut p.rotation,
+        &["auto", "0", "90", "180", "270"],
+    );
+    s(
+        "androidRotation",
+        &mut p.android_rotation,
         &["auto", "0", "90", "180", "270"],
     );
     f("cropL", &mut p.crop_l, 0.0, 400.0);
@@ -307,6 +367,8 @@ pub fn from_value(v: &Value) -> Prefs {
             p.android_encoder = e.into();
         }
     }
+    b("autoReconnect", &mut p.auto_reconnect);
+    b("hideMiInputNotice", &mut p.hide_mi_input_notice);
     p
 }
 
@@ -334,8 +396,8 @@ pub fn write_atomic(f: &std::path::Path, body: &[u8]) {
 
 pub fn to_value(p: &Prefs) -> Value {
     json!({
-        "version": 3, "theme": p.theme.as_str(), "glassOn": p.glass_on, "glassThick": p.glass, "lens": p.lens, "lang": p.lang.as_str(), "fit": p.fit.as_str(),
-        "fitWindow": p.fit_window, "rotation": p.rotation.as_str(),
+        "version": 3, "theme": p.theme.as_str(), "glassOn": p.glass_on, "glassThick": p.glass, "lens": p.lens, "lang": p.lang.as_str(), "fit": p.fit.as_str(), "fitAuto": true, "langZh": true,
+        "fitWindow": p.fit_window, "rotation": p.rotation.as_str(), "androidRotation": p.android_rotation.as_str(),
         "cropL": p.crop_l, "cropT": p.crop_t, "cropR": p.crop_r, "cropB": p.crop_b,
         "audioOut": p.audio_out.as_str(), "volume": p.volume, "lipSync": p.lip_sync,
         "audioBuffer": p.audio_buffer.as_str(), "touch": p.touch, "keyboard": p.keyboard,
@@ -345,6 +407,8 @@ pub fn to_value(p: &Prefs) -> Value {
         "androidMaxSize": p.android_max_size.as_str(), "androidFps": p.android_fps.as_str(),
         "androidBitrate": p.android_bitrate.as_str(), "androidCodec": p.android_codec.as_str(),
         "androidProfile": p.android_profile.as_str(), "androidEncoder": p.android_encoder.as_str(),
+        "autoReconnect": p.auto_reconnect,
+        "hideMiInputNotice": p.hide_mi_input_notice,
         "updateCheck": p.update_check, "updateChannel": p.update_channel.as_str(),
     })
 }
@@ -377,10 +441,15 @@ mod tests {
     #[test]
     fn fresh_install_defaults() {
         let p = defaults();
-        assert_eq!(
-            p.lang.as_str(),
-            system_lang().as_str(),
-            "the Windows language on a fresh install"
+        // This build opens in Simplified Chinese on purpose (the local change
+        // also runs as a one-time migration in `load`, which is what wins for
+        // anyone who already has a settings file). `system_lang` is still the
+        // value `install` uses for its shortcut labels.
+        assert_eq!(p.lang.as_str(), "zh_CN", "Simplified Chinese on a fresh install");
+        assert!(
+            ["en", "id", "ja", "zh_CN"].contains(&system_lang().as_str()),
+            "the detected Windows language is one ZenLink has: {}",
+            system_lang()
         );
         assert_eq!(p.theme.as_str(), "dark", "Liquid Glass Dark by default");
         assert_eq!(p.platform.as_str(), "");

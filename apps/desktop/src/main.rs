@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+#![recursion_limit = "256"] // the settings json! literal has many fields
 //! ZenLink (v2.5, generation "Next"): Rust shell (ADR-0001 Stage 1).
 
 #[macro_use]
@@ -176,6 +177,15 @@ struct App {
     /// Picture size the user chose by resizing, relative to the default fit
     /// (0 = never resized). Kept when the picture turns or settings change.
     user_scale: f32,
+    /// Size the user's drag last left the window at, and when it changed.
+    /// Once the drag stops, the width is snapped onto the picture.
+    settle: Option<(f32, f32, Instant)>,
+    /// Last width ZenLink grew the window back to (to meet the row's floor),
+    /// and when: stops a refused resize from being retried every frame.
+    grow: Option<(f32, Instant)>,
+    /// Full screen: keep the floating rail out until then (set while the
+    /// pointer is at the left edge).
+    rail_out: Option<Instant>,
     /// Picture prefs the window was fitted for (fit, rotation, crop, follow):
     /// only these may resize the window, not volume or other settings.
     fit_prefs: Option<String>,
@@ -202,6 +212,13 @@ struct App {
     rail_keys: Vec<String>,
     rail_sel: Option<String>,
     popped: Vec<String>,
+    /// Device menu tab (owner, 2026-12-12): "mirror" lists the phones the
+    /// picture can show, "files" the phones the drawer can browse. Empty means
+    /// the mirror list. Kept apart from `rail_sel` on purpose: sending a file
+    /// to the second phone must not change the phone on screen.
+    rail_tab: String,
+    /// The phone the Files list picked ("a:<key>"). None = follow the drawer.
+    file_sel: Option<String>,
     dots_at: Option<Instant>,
     /// A mode choice was just sent: keep the chooser closed until the
     /// backend's state catches up.
@@ -241,6 +258,10 @@ struct App {
     android_live: bool,
     /// Android status last shown in the window.
     android_shown: Option<android::Status>,
+    /// The phone's panel is dark on purpose (Alt+O / the Screen off chip): the
+    /// picture and the injected taps keep working. Checked when the session
+    /// ends so the phone never stays black behind a closed window.
+    screen_off: bool,
     /// USB / Wi-Fi of the device being mirrored.
     android_link: String,
     /// Which list entry was started (-1 = first ready), for Restart.
@@ -368,6 +389,11 @@ pub(crate) fn monitor_rect(w: &slint::Window) -> Option<(i32, i32, u32, u32)> {
 thread_local! {
     static APP: RefCell<App> = RefCell::new(App::default());
     static START: Instant = Instant::now();
+    // Last device-menu rows pushed to the UI. rail_refresh runs every frame;
+    // replacing the model with identical rows makes Slint destroy and rebuild
+    // every RailItem, which drops an in-progress press on "Screen"/"Files"
+    // (the user had to click several times). Only push when data really changed.
+    static RAIL_SIG: RefCell<Vec<(String, String, String, String, bool, bool, bool)>> = RefCell::new(Vec::new());
 }
 
 fn hwnd_of(w: &slint::Window) -> Option<HWND> {
@@ -964,8 +990,10 @@ fn on_state(ui: &AppWindow, st: &Value) {
     });
 }
 
-fn effective_rotation(p: &Prefs, shown: (u32, u32), device_rotation: u32) -> u32 {
-    match p.rotation.as_str() {
+/// The angle to show `shown` at. `choice` is the rotation setting that applies
+/// to the current device: `rotation` for Apple, `androidRotation` for Android.
+fn effective_rotation(choice: &str, shown: (u32, u32), device_rotation: u32) -> u32 {
+    match choice {
         "auto" => {
             if shown.0 > shown.1 {
                 0
@@ -1006,9 +1034,37 @@ fn work_area(ui: &AppWindow) -> Option<(f32, f32, f32, f32)> {
 /// Size the window around the picture (portrait or landscape).
 /// Gap between the picture and the glass stage edge (logical px).
 const PIC_INSET: f32 = 6.0;
-/// Narrowest window that still fits the header (logo, name, buttons,
-/// window controls).
-const MIN_W: f32 = 470.0;
+/// Full screen: the floating control rail sits here (logical px inside the
+/// window, 56 × 368 — see `ControlRail` in app.slint). The native picture
+/// window would draw over it, so this rect is cut out of the picture while
+/// the rail is out.
+const RAIL_X: f32 = 8.0;
+const RAIL_Y: f32 = 8.0;
+const RAIL_W: f32 = 56.0;
+const RAIL_H: f32 = 368.0;
+/// How far right of the rail edge the pointer still pulls the rail out.
+const RAIL_EDGE: f32 = 8.0;
+/// Keeps the rail out this long after the pointer leaves, so a quick slide
+/// over the edge does not flicker.
+const RAIL_HOLD: Duration = Duration::from_millis(320);
+/// Narrowest window that still fits the header (logo, name, window
+/// controls). The mirroring controls moved to the left rail, so the window
+/// can shrink to the picture's width (2026-12-05).
+const MIN_W: f32 = 270.0;
+/// Window width floor while there is no picture: the header (logo, name,
+/// status, window controls) fits from here (mirrors `app.slint`). While a
+/// picture fills the window in Auto-fit the floor drops to [`MIN_W`], so the
+/// window can shrink to the picture's own width.
+const HEADER_MIN_W: f32 = 470.0;
+/// The picture column never goes below this width (logical px). Panels sit in
+/// the same row as the picture, so a window narrower than `chrome + this`
+/// squeezes the stage into a dotted sliver (owner's report, 2026-12-06).
+const MIN_STAGE_W: f32 = 200.0;
+/// How much wider (logical px) than the picture the drag may leave the
+/// window before ZenLink takes the rest and sits the picture flush.
+const SNAP_PX: f32 = 28.0;
+/// A drag counts as finished after this long without a size change.
+const SNAP_SETTLE: Duration = Duration::from_millis(140);
 /// How long ZenLink trusts that an overlay it opened is still open.
 const PANEL_TTL: Duration = Duration::from_secs(20);
 
@@ -1028,8 +1084,8 @@ fn idle_stage_w(ui: &AppWindow) -> f32 {
 /// Picture prefs that change the window's fitted size.
 fn fit_prefs_key(p: &Prefs) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}",
-        p.fit, p.rotation, p.fit_window, p.crop_l, p.crop_t, p.crop_r, p.crop_b
+        "{}|{}|{}|{}|{}|{}|{}|{}",
+        p.fit, p.rotation, p.android_rotation, p.fit_window, p.crop_l, p.crop_t, p.crop_r, p.crop_b
     )
 }
 
@@ -1071,10 +1127,75 @@ fn fit_window(ui: &AppWindow, shown: (u32, u32), scale: f32) -> Option<(f32, f32
     Some((size.width, size.height))
 }
 
+/// Width at which the picture fills the window exactly at `height`: no glass
+/// margins on either side. Only meaningful for "contain", where a picture
+/// that fits by height leaves bars left and right.
+fn picture_window_width(ui: &AppWindow, shown: (u32, u32), height: f32) -> f32 {
+    let chrome_w = ui.get_chrome_w() + 2.0 * PIC_INSET;
+    let chrome_h = ui.get_chrome_h() + 2.0 * PIC_INSET;
+    let aspect = shown.0 as f32 / shown.1.max(1) as f32;
+    ((height - chrome_h).max(1.0) * aspect + chrome_w).max(MIN_W)
+}
+
+/// After the user stops dragging: if they left the window only a little wider
+/// than the picture, take the difference so the picture sits flush in the
+/// glass instead of floating between two bars. Returns the size it set.
+fn snap_to_picture(ui: &AppWindow, shown: (u32, u32), cur: LogicalSize) -> Option<(f32, f32)> {
+    let want = picture_window_width(ui, shown, cur.height);
+    let gap = cur.width - want;
+    // A hair of margin is already flush; anything past the threshold is a
+    // size the user meant to keep.
+    if gap <= 0.5 || gap > SNAP_PX {
+        return None;
+    }
+    let size = LogicalSize::new(want, cur.height);
+    ui.window().set_size(size);
+    if let Some(wa) = work_area(ui) {
+        keep_on_screen(ui, wa, size);
+    }
+    Some((size.width, size.height))
+}
+
+/// The user's picture scale, read back from a window size they chose.
+fn user_scale_of(ui: &AppWindow, shown: (u32, u32), size: (f32, f32)) -> Option<f32> {
+    let (dw, dh) = default_fit(ui, shown)?;
+    let cw = ui.get_chrome_w() + 2.0 * PIC_INSET;
+    let ch = ui.get_chrome_h() + 2.0 * PIC_INSET;
+    let k = ((size.0 - cw) / dw).min((size.1 - ch) / dh);
+    (k.is_finite() && k > 0.0).then(|| k.clamp(0.2, 4.0))
+}
+
 /// Show the connection mode chooser, widening the window so the sheet fits.
 fn open_chooser(ui: &AppWindow) {
     ui.set_chooser_open(true);
     widen_for_sheet(ui);
+}
+
+/// Is the pointer in the strip that pulls the full-screen rail out: the left
+/// edge of the window, level with the rail.
+fn cursor_at_rail(ui: &AppWindow, sf: f32) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return false;
+    }
+    let pos = ui.window().position();
+    let (x, y) = ((pt.x - pos.x) as f32 / sf, (pt.y - pos.y) as f32 / sf);
+    (0.0..=RAIL_X + RAIL_W + RAIL_EDGE).contains(&x) && (0.0..=RAIL_Y + RAIL_H).contains(&y)
+}
+
+/// Put the window around the picture: the default fit for this screen,
+/// dropping the scale the user arrived at by resizing.
+fn best_size(ui: &AppWindow, shown: (u32, u32)) {
+    APP.with_borrow_mut(|a| {
+        a.user_scale = 0.0;
+        // Let the tick fit it again after a prefs change (fit, rotation).
+        a.fitted = None;
+        a.settle = None;
+    });
+    let size = fit_window(ui, shown, 0.0);
+    APP.with_borrow_mut(|a| a.fit_set = size);
 }
 
 /// Widens the window so a full-window sheet (mode chooser, platform screen) fits.
@@ -1093,8 +1214,10 @@ fn widen_for_sheet(ui: &AppWindow) {
     });
     // Never narrower than the idle stage plus the open settings panel (the
     // window may not have taken that size yet when this runs at launch).
+    let rail = if ui.get_fullscreen() || ui.get_immersive() { 0.0 } else { 56.0 };
+    let pad = if ui.get_immersive() { 8.0 } else { 16.0 };
     let want = if ui.get_settings_open() || ui.get_menu_open() {
-        idle_stage_w(ui) + 16.0 + 368.0 * ui.get_sp() + 216.0 * ui.get_mp()
+        idle_stage_w(ui) + rail + pad + 368.0 * ui.get_sp() + 160.0 * ui.get_mp()
     } else {
         600.0
     };
@@ -1237,6 +1360,14 @@ fn check_media_foundation(ui: &AppWindow) {
 
 fn open_sheet(ui: &AppWindow, kind: &str, title: String, body: String, ok: String, cancel: String) {
     APP.with_borrow_mut(|a| a.sheet = Some(kind.into()));
+    // The MIUI guide asks the user to tap the phone screen (to enable
+    // "USB debugging (Security settings)"). A modal backdrop would swallow
+    // those taps, so show this one as a non-blocking card docked at the top.
+    ui.set_sheet_passthrough(kind == "mi-input");
+    // Only the MIUI hint repeats on every connection, so only it gets the
+    // "Don't show this again" toggle.
+    ui.set_sheet_remember_visible(kind == "mi-input");
+    ui.set_sheet_remember(false);
     ui.set_sheet_title(title.into());
     ui.set_sheet_body(body.into());
     ui.set_sheet_ok(ok.into());
@@ -1496,6 +1627,9 @@ fn start_android_poll(ui: &AppWindow) {
             zenlink_android::props::Props,
         > = Default::default();
         let mut tried_start = false;
+        // Auto reconnect: remember the last device we auto-started so a
+        // plugged-in phone starts once, not every 2 s while it stays Ready.
+        let auto_done = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
         loop {
             let mode = ANDROID_POLL.load(Relaxed);
             if ADB_RETRY.swap(false, Relaxed) {
@@ -1587,10 +1721,34 @@ fn start_android_poll(ui: &AppWindow) {
                 && matches!(view, AdbView::Running { .. })
                 && usbphones::phone_without_adb();
             let w = weak.clone();
+            let auto_done = auto_done.clone();
             if slint::invoke_from_event_loop(move || {
-                if let Some(ui) = w.upgrade() {
-                    show_android(&ui, &view, &list, phone_seen);
-                }
+                let Some(ui) = w.upgrade() else { return };
+                show_android(&ui, &view, &list, phone_seen);
+
+                // Auto reconnect: a Ready phone on USB starts mirroring on its
+                // own when the setting is on. Skip while Apple or Android is
+                // already streaming, and start each device only once until it
+                // is unplugged (its key leaves the list).
+                if !ui.get_prefs().auto_reconnect { return; }
+                if ui.get_phase().as_str() == "streaming"
+                    || ui.get_android_phase().as_str() == "streaming"
+                    || ui.get_android_phase().as_str() == "connecting"
+                    || ui.get_android_phase().as_str() == "activating" { return; }
+                use zenlink_android::devices::Connection;
+                use zenlink_android::discovery::Readiness;
+                let ready_usb = list.iter().find(|d| {
+                    d.readiness == Readiness::Ready
+                        && d.primary.connection == Connection::Usb
+                });
+                let Some(dev) = ready_usb else { return };
+                let key = format!("{}:{}", dev.id.key, dev.primary.serial);
+                let mut done = auto_done.lock().unwrap();
+                if done.as_deref() == Some(key.as_str()) { return; }
+                log::info!("android: auto reconnect - starting mirroring for {}", dev.name.display);
+                *done = Some(key);
+                android_start(&ui, -1);
+                show_toast(&ui, i18n::tr("Auto reconnect: starting mirroring…"));
             })
             .is_err()
             {
@@ -1819,6 +1977,7 @@ fn android_store_prefs(p: &Prefs) {
     with_store(|s| {
         let e = s.entry(&key);
         e.set_picture(devprofiles::picture_of(p));
+        e.rotation = p.android_rotation.to_string();
     });
 }
 
@@ -2777,10 +2936,64 @@ fn rail_refresh(ui: &AppWindow) {
         });
     // On Home only Home is highlighted; the pick is kept for coming back.
     let home = ui.get_screen().as_str() == "platform";
+    // The Files list highlights its own phone: the one the drawer shows. It
+    // never borrows the mirror highlight, so sending a file to the second
+    // phone leaves the picture (and its highlighted row) alone.
+    let (tab, file_sel) = APP.with_borrow(|a| {
+        let tab = if a.rail_tab == "files" {
+            "files"
+        } else {
+            "mirror"
+        };
+        (tab, a.file_sel.clone())
+    });
+    let files_want = file_sel
+        .filter(|k| keys.contains(k))
+        .or_else(|| {
+            let serial = filewin::phone_serial()?;
+            let key = list
+                .iter()
+                .find(|d| d.primary.serial == serial)
+                .map(|d| format!("a:{}", d.id.key))?;
+            keys.contains(&key).then_some(key)
+        })
+        .or_else(|| sel.clone())
+        .filter(|k| k.starts_with("a:"));
+    let files_on = tab == "files";
     for (r, k) in rows.iter_mut().zip(&keys) {
-        r.selected = !home && sel.as_ref() == Some(k);
+        r.selected = if files_on {
+            files_want.as_ref() == Some(k)
+        } else {
+            !home && sel.as_ref() == Some(k)
+        };
     }
-    ui.set_rail_devices(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+    if ui.get_rail_tab().as_str() != tab {
+        ui.set_rail_tab(tab.into());
+    }
+    // Compare the visible fields against the last push. Replacing the model
+    // rebuilds every RailItem; doing that every frame eats the mouse press on
+    // the Screen / Files sub-menu. Skip the push when nothing visible changed.
+    let sig: Vec<(String, String, String, String, bool, bool, bool)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.kind.to_string(), r.title.to_string(), r.sub.to_string(),
+                r.state.to_string(), r.selected, r.files, r.pop,
+            )
+        })
+        .collect();
+    let changed = RAIL_SIG.with(|prev| {
+        let mut prev = prev.borrow_mut();
+        if *prev == sig {
+            false
+        } else {
+            *prev = sig;
+            true
+        }
+    });
+    if changed {
+        ui.set_rail_devices(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+    }
     APP.with_borrow_mut(|a| {
         a.rail_keys = keys;
         a.rail_sel = sel;
@@ -2796,9 +3009,53 @@ fn rail_android() -> Option<zenlink_android::discovery::AndroidDevice> {
 }
 
 fn rail_pick(ui: &AppWindow, i: i32) {
-    let Some(key) = APP.with_borrow(|a| a.rail_keys.get(usize::try_from(i).ok()?).cloned()) else {
+    let Some(idx) = usize::try_from(i).ok() else {
         return;
     };
+    let (Some(key), prev, tab) = APP.with_borrow(|a| {
+        (
+            a.rail_keys.get(idx).cloned(),
+            a.rail_sel.clone(),
+            a.rail_tab.clone(),
+        )
+    }) else {
+        return;
+    };
+    // The Files list only chooses what the drawer browses. It never starts,
+    // switches or stops a mirror, so a file can go to the second phone while
+    // the first one keeps its picture (owner, 2026-12-12).
+    if tab == "files" {
+        if !key.starts_with("a:") {
+            // Apple phones have no drawer yet.
+            show_toast(ui, i18n::tr("Files are Android only for now."));
+            return;
+        }
+        APP.with_borrow_mut(|a| a.file_sel = Some(key.clone()));
+        let ready = APP.with_borrow(|a| {
+            key.strip_prefix("a:")
+                .and_then(|id| a.android_list.iter().find(|d| d.id.key == id))
+                .is_some_and(|d| d.readiness == zenlink_android::discovery::Readiness::Ready)
+        });
+        if !ready {
+            rail_refresh(ui);
+            show_toast(ui, i18n::tr("Pick a ready Android phone first."));
+            return;
+        }
+        let open = ui.get_drawer_files();
+        ui.set_drawer_files(true);
+        ui.set_drawer_screen(false);
+        if !files_show_selected(ui) {
+            ui.set_drawer_files(open);
+            rail_refresh(ui);
+            return;
+        }
+        if !open {
+            ui.invoke_files_toggled(true);
+            ui.invoke_panel_toggled(true);
+        }
+        rail_refresh(ui);
+        return;
+    }
     APP.with_borrow_mut(|a| a.rail_sel = Some(key.clone()));
     let remember = ui.get_prefs().remember_platform;
     if let Some(id) = key.strip_prefix("i:") {
@@ -2815,7 +3072,11 @@ fn rail_pick(ui: &AppWindow, i: i32) {
         apple::engine().show(Some(id.to_string()));
         ui.invoke_apple_pick(id.into());
     } else {
-        if ui.get_screen().as_str() != "android" {
+        // Already on the Android screen: picking another phone is the switch.
+        // This used to only move the highlight, so the picture kept showing
+        // the old phone and the way over was Stop, then Start.
+        let switching = ui.get_screen().as_str() != "android";
+        if switching {
             if apple::in_use() {
                 apple::engine().show(None); // Apple sessions keep running off screen
             } else if matches!(
@@ -2826,19 +3087,37 @@ fn rail_pick(ui: &AppWindow, i: i32) {
             }
             ui.invoke_choose_platform("android".into(), remember);
             android_park(false);
+        } else if ui.get_android_phase().as_str() != "idle" {
+            // A session is running or still starting: picking another phone
+            // replaces it. Re-picking the same row is a no-op, so clicking the
+            // live row does not tear a working mirror down.
+            if prev.as_ref() != Some(&key) {
+                if let Some(idx) = APP.with_borrow(|a| {
+                    let id = key.strip_prefix("a:")?;
+                    a.android_list.iter().position(|d| d.id.key == id)
+                }) {
+                    android_start(ui, idx as i32);
+                }
+            }
         }
-        if ui.get_drawer_files() {
+        // The drawer follows the phone on screen (it is the mirror's phone),
+        // unless the owner pinned another one in the Files list.
+        if ui.get_drawer_files() && APP.with_borrow(|a| a.file_sel.is_none()) {
             files_show_selected(ui);
         }
     }
     rail_refresh(ui);
 }
 
-/// Shows the selected Android phone in the Files drawer; false (and a
-/// toast) when no ready phone is selected.
+/// Shows the drawer's phone; false (and a toast) when no ready phone is
+/// selected. The Files list's own pick wins; otherwise the phone on screen.
 fn files_show_selected(ui: &AppWindow) -> bool {
     use zenlink_android::discovery::Readiness;
-    match rail_android().filter(|d| d.readiness == Readiness::Ready) {
+    let pinned = APP.with_borrow(|a| {
+        let key = a.file_sel.as_deref()?.strip_prefix("a:")?;
+        a.android_list.iter().find(|d| d.id.key == key).cloned()
+    });
+    match pinned.or_else(rail_android).filter(|d| d.readiness == Readiness::Ready) {
         Some(d) => {
             filewin::show(
                 ui,
@@ -2951,7 +3230,53 @@ fn android_park(park: bool) -> bool {
 }
 
 /// Ends the Android session, if any.
+/// Turns the phone's panel off (or back on) while mirroring goes on. The picture
+/// and every injected tap keep working; only the phone's own display goes dark.
+/// scrcpy calls this "turn screen off" (Ctrl+O) and it is the same control
+/// message its server handles (see `android::Shared::set_screen_off`).
+fn toggle_screen_off(ui: &AppWindow) {
+    if ui.get_screen().as_str() != "android" {
+        show_toast(
+            ui,
+            i18n::tr("Turning the phone screen off works with Android phones only."),
+        );
+        return;
+    }
+    let Some(sh) = android::active() else {
+        show_toast(ui, i18n::tr("Start mirroring first."));
+        return;
+    };
+    let off = !APP.with_borrow(|a| a.screen_off);
+    sh.set_screen_off(off);
+    APP.with_borrow_mut(|a| a.screen_off = off);
+    ui.set_screen_off(off);
+    show_toast(
+        ui,
+        if off {
+            i18n::tr("Phone screen off — the picture and taps keep working (Alt+O)")
+        } else {
+            i18n::tr("Phone screen on (Alt+O)")
+        },
+    );
+}
+
+/// Lights the phone's screen again when its session ends. Nothing can reach the
+/// device once the control socket is gone, so this has to happen first.
+fn screen_off_restore(ui: &AppWindow) {
+    if !APP.with_borrow(|a| a.screen_off) {
+        return;
+    }
+    if let Some(sh) = android::active() {
+        sh.set_screen_off(false);
+    }
+    APP.with_borrow_mut(|a| a.screen_off = false);
+    ui.set_screen_off(false);
+}
+
 fn android_stop(ui: &AppWindow) {
+    // A dark phone must not outlive its session: light it up before the control
+    // socket goes away (nothing could reach it afterwards).
+    screen_off_restore(ui);
     ui.set_android_apps_open(false);
     let had = APP.with_borrow_mut(|a| {
         a.android_pending = None;
@@ -3015,7 +3340,7 @@ fn android_tick(ui: &AppWindow) {
     }
     let was_blocked =
         APP.with_borrow(|a| a.android_shown.as_ref().is_some_and(|s| s.input_blocked));
-    if st.input_blocked && !was_blocked {
+    if st.input_blocked && !was_blocked && !ui.get_prefs().hide_mi_input_notice {
         open_sheet(
             ui,
             "mi-input",
@@ -3110,6 +3435,7 @@ fn run_shortcut(
             .into(),
         ),
         Shortcut::Lock => ui.invoke_action("lock".into()),
+        Shortcut::ScreenOff => ui.invoke_action("screen-off".into()),
         Shortcut::CopyText => copy_screen_text(ui),
         Shortcut::ClearText => {
             ocr::clear();
@@ -3526,6 +3852,158 @@ fn main() -> Result<(), slint::PlatformError> {
     if std::env::var_os("ZL_OPEN_SETTINGS").is_some() {
         ui.set_settings_open(true);
     }
+    // Test hook: mirror the first ready phone, turn its screen off, then stop --
+    // which must light the phone again. Checks the whole path without a mouse;
+    // the phone's own display is the witness (see `dumpsys power`).
+    if std::env::var_os("ZL_SCREEN_OFF_TEST").is_some() {
+        let weak = ui.as_weak();
+        slint::Timer::single_shot(Duration::from_secs(4), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let idx = APP.with_borrow(|a| {
+                a.android_list
+                    .iter()
+                    .position(|d| d.readiness == zenlink_android::discovery::Readiness::Ready)
+                    .map(|i| i as i32)
+            });
+            eprintln!("SCREEN-OFF-TEST start {:?}", idx);
+            android_start(&ui, idx.unwrap_or(0));
+            let w2 = ui.as_weak();
+            slint::Timer::single_shot(Duration::from_secs(12), move || {
+                let Some(ui) = w2.upgrade() else { return };
+                eprintln!("SCREEN-OFF-TEST phase = {}", ui.get_android_phase());
+                ui.invoke_action("screen-off".into());
+                eprintln!(
+                    "SCREEN-OFF-TEST off: toast = {:?}, flag = {}",
+                    ui.get_toast(),
+                    ui.get_screen_off()
+                );
+                let w3 = ui.as_weak();
+                slint::Timer::single_shot(Duration::from_secs(6), move || {
+                    let Some(ui) = w3.upgrade() else { return };
+                    eprintln!("SCREEN-OFF-TEST still off = {}", ui.get_screen_off());
+                    android_stop(&ui); // must light the phone again
+                    eprintln!(
+                        "SCREEN-OFF-TEST after stop: flag = {}, phase = {}",
+                        ui.get_screen_off(),
+                        ui.get_android_phase()
+                    );
+                    let _ = slint::quit_event_loop();
+                });
+            });
+        });
+    }
+    // Test hook: exercise the stage gestures without a mouse. The window is
+    // sized by `chrome_w`, so a collapse must narrow it by the sidebar's 160px
+    // and nothing else; this prints what actually happened. It arms the same
+    // `stage-pending` flag a click sets, so the 550ms timer is the thing under
+    // test, not just the action it eventually calls.
+    if std::env::var_os("ZL_STAGE_TEST").is_some() {
+        let weak = ui.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(1200), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let w = ui.window();
+            let sf = w.scale_factor();
+            let before = w.size().to_logical(sf).width;
+            eprintln!(
+                "STAGE-TEST armed, menu-open = {}, settings-open = {} (sp {}), width = {before}",
+                ui.get_menu_open(),
+                ui.get_settings_open(),
+                ui.get_sp()
+            );
+            ui.set_stage_pending(true);
+            let w2 = ui.as_weak();
+            slint::Timer::single_shot(Duration::from_millis(900), move || {
+                let Some(ui) = w2.upgrade() else { return };
+                let w = ui.window();
+                let sf = w.scale_factor();
+                let after = w.size().to_logical(sf).width;
+                eprintln!(
+                    "STAGE-TEST after timer: menu-open = {}, width {before} -> {after} (delta {})",
+                    ui.get_menu_open(),
+                    after - before
+                );
+                // A double-click cancels the armed promise instead of collapsing.
+                ui.set_stage_pending(false);
+                eprintln!("STAGE-TEST pending cancelled = {}", !ui.get_stage_pending());
+                // Two lists, one rail: moving the menu to Files and back must
+                // leave the mirrored phone (and the drawer) exactly as it was.
+                {
+                    let snap = |_ui: &AppWindow| {
+                        APP.with_borrow(|a| (a.rail_sel.clone(), a.rail_tab.clone()))
+                    };
+                    let before = snap(&ui);
+                    ui.invoke_rail_tab_picked("files".into());
+                    let mid = snap(&ui);
+                    let marked: Vec<String> = ui
+                        .get_rail_devices()
+                        .iter()
+                        .filter(|r| r.selected)
+                        .map(|r| r.title.to_string())
+                        .collect();
+                    let drawer = ui.get_drawer_files();
+                    ui.invoke_rail_tab_picked("mirror".into());
+                    let after = snap(&ui);
+                    eprintln!("STAGE-TEST tabs: mirror {before:?} -> files {mid:?}");
+                    eprintln!(
+                        "STAGE-TEST tabs: files marks {marked:?}, drawer open = {drawer}; back to {after:?}"
+                    );
+                }
+                // Immersive is now a button: it toggles in and out.
+                ui.invoke_window_action("immersive".into());
+                let once = ui.get_immersive();
+                ui.invoke_window_action("immersive".into());
+                eprintln!(
+                    "STAGE-TEST immersive toggle = {once}, back out = {}",
+                    !ui.get_immersive()
+                );
+                // The old double-click-to-leave action is gone: it must not
+                // change the mode any more.
+                ui.set_immersive(true);
+                ui.invoke_window_action("immersive-bar".into());
+                eprintln!(
+                    "STAGE-TEST immersive-bar still enters/leaves = {} (must be false)",
+                    !ui.get_immersive()
+                );
+                ui.set_immersive(false);
+                // The stage double-click now asks for the best size. Without a
+                // picture it says so instead of resizing.
+                ui.invoke_best_size();
+                eprintln!("STAGE-TEST best-size toast = {:?}", ui.get_toast());
+                // Screen off (Alt+O): the window's own action, not an Android
+                // one, so it answers even when no phone is mirrored yet.
+                ui.set_toast("".into());
+                ui.invoke_action("screen-off".into());
+                eprintln!("STAGE-TEST screen-off toast = {:?}", ui.get_toast());
+                // Let the layout settle, then report where the header button
+                // landed in both modes: it must sit left of the window controls
+                // and never on top of them.
+                let w3 = ui.as_weak();
+                slint::Timer::single_shot(Duration::from_millis(350), move || {
+                    let Some(ui) = w3.upgrade() else { return };
+                    let report = |ui: &AppWindow| {
+                        eprintln!(
+                            "STAGE-TEST header button (immersive = {}): x = {}, y = {}, {}x{}, window controls at x = {} w = {}",
+                            ui.get_immersive(),
+                            ui.get_imm_x(),
+                            ui.get_imm_y(),
+                            ui.get_imm_w(),
+                            ui.get_imm_h(),
+                            ui.get_lights_x(),
+                            ui.get_lights_w()
+                        );
+                    };
+                    report(&ui);
+                    ui.set_immersive(true);
+                    let w4 = ui.as_weak();
+                    slint::Timer::single_shot(Duration::from_millis(350), move || {
+                        let Some(ui) = w4.upgrade() else { return };
+                        report(&ui);
+                        let _ = slint::quit_event_loop();
+                    });
+                });
+            });
+        });
+    }
 
     // The in-process API (backend.rs), then a state poll loop.
     {
@@ -3677,7 +4155,16 @@ fn main() -> Result<(), slint::PlatformError> {
                 APP.with_borrow_mut(|a| a.sheet = Some(kind));
                 return; // no buttons while the change runs
             }
+            // Read the toggle before the sheet goes away: "Don't show this
+            // again" counts whether the user presses the action or dismisses.
+            let remember = ui.get_sheet_remember_visible() && ui.get_sheet_remember();
             ui.set_sheet_open(false);
+            if remember {
+                let mut p = ui.get_prefs();
+                p.hide_mi_input_notice = true;
+                ui.set_prefs(p.clone());
+                prefs::save(&p);
+            }
             if !yes {
                 return;
             }
@@ -3767,7 +4254,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 &quit,
             );
             let android_changed = devprofiles::picture_of(&p) != devprofiles::picture_of(&last)
-                || p.android_profile != last.android_profile;
+                || p.android_profile != last.android_profile
+                || p.android_rotation != last.android_rotation;
             LAST_PREFS.with_borrow_mut(|l| *l = Some(p.clone()));
             if let Some(ui) = weak.upgrade() {
                 if ui.get_prefs() != p {
@@ -3839,9 +4327,10 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_sp(if ui.get_settings_open() { 1.0 } else { 0.0 });
     ui.set_mp(if ui.get_menu_open() { 1.0 } else { 0.0 });
     if ui.get_settings_open() || ui.get_menu_open() {
-        // Settings start open: the window is the usual idle stage plus the
-        // panel, not the panel squeezed into the default window (the window
-        // has no size yet here, so do not measure it).
+        // Settings start closed (owner, 2026-12-12); the device menu starts
+        // open, so the window is the usual idle stage plus the menu, not the
+        // menu squeezed into the default window (the window has no size yet
+        // here, so do not measure it).
         APP.with_borrow_mut(|a| a.hold_stage = Some(IDLE_STAGE_W));
     }
     // First screen: the platform selector, unless the user opted in to
@@ -3916,7 +4405,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 let a = api.clone();
                 std::thread::spawn(move || cast_stop(&a));
             }
-            android_stop(&ui);
+            // A running phone keeps mirroring off screen, so picking the same
+            // device again returns to the picture. It used to end the session
+            // here, and "Home" plus the device row then left a dead window
+            // (2026-12-06).
+            if !android_park(true) {
+                android_stop(&ui);
+            }
             let f = APP.with_borrow_mut(|a| {
                 let f = a
                     .flow
@@ -4043,6 +4538,19 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
         let weak = ui.as_weak();
+        ui.on_rail_tab_picked(move |t| {
+            let Some(ui) = weak.upgrade() else { return };
+            // Only the highlight moves: the mirror and the drawer each keep
+            // the phone they had, so switching tabs never disturbs either.
+            let tab = if t.as_str() == "files" {
+                "files"
+            } else {
+                "mirror"
+            };
+            APP.with_borrow_mut(|a| a.rail_tab = tab.to_string());
+            rail_refresh(&ui);
+        });
+        let weak = ui.as_weak();
         ui.on_rail_pop(move |i| {
             if let Some(ui) = weak.upgrade() {
                 rail_pop(&ui, i);
@@ -4058,6 +4566,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         ui.on_files_toggled(move |open| {
             if let Some(ui) = weak.upgrade() {
+                // Opened from the Mirror list (the per-phone Files item): the
+                // drawer follows the phone on screen, so drop an older Files
+                // pick instead of showing another phone's folder.
+                if open && APP.with_borrow(|a| a.rail_tab != "files") {
+                    APP.with_borrow_mut(|a| a.file_sel = None);
+                }
                 if open && !files_show_selected(&ui) {
                     ui.set_drawer_files(false);
                     ui.invoke_panel_toggled(false);
@@ -4161,6 +4675,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 apps_open(&ui);
                 return;
             }
+            // Own action (not an Android one): it keeps the session state in
+            // `App.screen_off` and reports through a toast.
+            if a.as_str() == "screen-off" {
+                toggle_screen_off(&ui);
+                return;
+            }
             if ui.get_screen().as_str() == "android" {
                 if let Some(sh) = android::active() {
                     if sh.action(a.as_str()) {
@@ -4228,15 +4748,25 @@ fn main() -> Result<(), slint::PlatformError> {
                     push_audio(&ui.get_prefs(), m);
                 }
                 "rotate" => {
+                    // Turns the setting that applies to the device on screen:
+                    // Android has its own angle (`androidRotation`).
                     let mut p = ui.get_prefs();
-                    p.rotation = match p.rotation.as_str() {
-                        "auto" => "90",
-                        "90" => "180",
-                        "180" => "270",
-                        "270" => "0",
-                        _ => "auto",
+                    let on_android = ui.get_screen().as_str() == "android";
+                    let next = |cur: &str| -> slint::SharedString {
+                        match cur {
+                            "auto" => "90",
+                            "90" => "180",
+                            "180" => "270",
+                            "270" => "0",
+                            _ => "auto",
+                        }
+                        .into()
+                    };
+                    if on_android {
+                        p.android_rotation = next(p.android_rotation.as_str());
+                    } else {
+                        p.rotation = next(p.rotation.as_str());
                     }
-                    .into();
                     set_prefs(&ui, p.clone());
                     prefs::save(&p);
                     APP.with_borrow_mut(|a| a.fitted = None);
@@ -4458,6 +4988,35 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // "BEST" in the toolbar: put the window back around the picture — its own
+    // aspect at the default fit size (85% of the screen's height), forgetting
+    // a size the user (or an earlier fit) left behind.
+    {
+        let weak = ui.as_weak();
+        ui.on_best_size(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let shown = APP
+                .with_borrow(|a| a.view.as_ref().map(|v| v.shown_size()))
+                .filter(|s| s.0 > 0 && s.1 > 0);
+            let Some(shown) = shown else {
+                show_toast(&ui, i18n::tr("Best size follows the picture — start mirroring first."));
+                return;
+            };
+            // A maximised window ignores the size it is given: restore first,
+            // then fit once Windows has settled on the restored frame.
+            if ui.window().is_maximized() {
+                ui.window().set_maximized(false);
+                let weak = ui.as_weak();
+                slint::Timer::single_shot(Duration::from_millis(160), move || {
+                    if let Some(ui) = weak.upgrade() {
+                        best_size(&ui, shown);
+                    }
+                });
+            } else if !is_full() {
+                best_size(&ui, shown);
+            }
+        });
+    }
     // Frameless window: move, resize, minimise, maximise, close.
     {
         let weak = ui.as_weak();
@@ -4526,6 +5085,9 @@ fn main() -> Result<(), slint::PlatformError> {
                         last_drag.set(Some(now));
                         w.with_winit_window(|ww| ww.drag_window());
                     }
+                }
+                "immersive" => {
+                    ui.set_immersive(!ui.get_immersive());
                 }
                 r if r.starts_with("resize-") => {
                     let dir = match &r[7..] {
@@ -4836,9 +5398,12 @@ fn main() -> Result<(), slint::PlatformError> {
                         keep_on_screen(&ui, wa, size);
                     }
                 }
-                let end = 16.0
+                let rail = if ui.get_fullscreen() || ui.get_immersive() { 0.0 } else { 56.0 };
+                let pad = if ui.get_immersive() { 8.0 } else { 16.0 };
+                let end = rail
+                    + pad
                     + if ui.get_settings_open() { 368.0 } else { 0.0 }
-                    + if ui.get_menu_open() { 216.0 } else { 0.0 }
+                    + if ui.get_menu_open() { 160.0 } else { 0.0 }
                     + if ui.get_drawer_screen() || ui.get_drawer_files() { 448.0 } else { 0.0 };
                 if (chrome - end).abs() < 0.01 {
                     APP.with_borrow_mut(|a| {
@@ -4863,6 +5428,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     && !ui.get_adding()
                     && !ui.get_close_ask();
                 // scrcpy sends the picture already turned; Apple reports the angle separately.
+                // Android keeps its own angle (`androidRotation`), so correcting an
+                // upside-down phone no longer turns an iPhone picture around.
                 let device_rotation = if on_android { 0 } else { a.device_rotation };
                 let Some(v) = a.view.as_ref() else { return };
                 v.set_crop(p.crop_l as u32, p.crop_t as u32, p.crop_r as u32, p.crop_b as u32);
@@ -4875,7 +5442,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 // directly: briefly setting rotation 0 let the render thread
                 // draw a wrong frame).
                 let raw = v.source_size();
-                let rot = effective_rotation(&p, raw, device_rotation);
+                // `auto` keeps the frame as scrcpy sent it on Android (already
+                // turned), and follows the reported angle on Apple.
+                let choice = if on_android {
+                    p.android_rotation.as_str()
+                } else {
+                    p.rotation.as_str()
+                };
+                let rot = effective_rotation(choice, raw, device_rotation);
                 v.set_rotation(rot);
                 input.rotation.store(rot, Relaxed);
                 v.set_background(0x000000);
@@ -4898,9 +5472,38 @@ fn main() -> Result<(), slint::PlatformError> {
                     y += (h - ph) / 2.0;
                     (w, h) = (pw, ph);
                 }
+                // Full screen: the rail floats over the picture and slides out
+                // when the pointer reaches the left edge. The pointer sits over
+                // the native picture window, which Slint never sees, so the
+                // cursor is read here. (`is_full()` would borrow APP again.)
+                let full = a.full_restore.is_some();
+                let want_rail = full && cursor_at_rail(&ui, sf);
+                if want_rail {
+                    a.rail_out = Some(Instant::now() + RAIL_HOLD);
+                }
+                let rail_out = full && a.rail_out.is_some_and(|t| Instant::now() < t);
+                if rail_out != ui.get_rail_peek() {
+                    ui.set_rail_peek(rail_out);
+                }
                 // Toast and tooltip stay visible over the picture.
                 let mut holes = Vec::new();
                 let px = |v: f32| (v * sf).round() as i32;
+                if rail_out {
+                    holes.push((px(RAIL_X), px(RAIL_Y), px(RAIL_W), px(RAIL_H)));
+                }
+                // The notice card as well: the video child window always paints
+                // over Slint, which cut the right half of the MIUI hint off.
+                if ui.get_sheet_open() {
+                    let (sx, sy, sw, sh) = (
+                        ui.get_sheet_card_x(),
+                        ui.get_sheet_card_y(),
+                        ui.get_sheet_card_w(),
+                        ui.get_sheet_card_h(),
+                    );
+                    if sw > 0.0 && sh > 0.0 {
+                        holes.push((px(sx), px(sy), px(sw), px(sh)));
+                    }
+                }
                 if ui.get_tip_on() {
                     holes.push((px(ui.get_tip_x()), px(ui.get_tip_y()), px(ui.get_tip_w()), px(ui.get_tip_h())));
                 }
@@ -4930,28 +5533,82 @@ fn main() -> Result<(), slint::PlatformError> {
                     a.fit_prefs = Some(fit_prefs_key(&p));
                 }
                 let free = a.full_restore.is_none() && !ui.window().is_maximized();
-                if streaming && p.fit_window && shown.0 > 0 && free {
+                let fit_room = streaming && p.fit_window && shown.0 > 0 && free;
+                // With a picture on and no panel beside it, the window may go as
+                // narrow as the picture itself: the header floor (470 px) used
+                // to stop a portrait picture's window before its bars were gone
+                // (2026-12-06).
+                // Open panels share the row with the picture, so the floor has
+                // to cover them too: rail + padding + panels + a usable stage.
+                let row_floor = (ui.get_chrome_w() + MIN_STAGE_W).max(MIN_W);
+                let fit_min = if fit_room && !ui.get_settings_open() {
+                    row_floor
+                } else {
+                    HEADER_MIN_W.max(row_floor)
+                };
+                if (ui.get_fit_min_width() - fit_min).abs() > 0.5 {
+                    ui.set_fit_min_width(fit_min);
+                }
+                // Coming back from full screen, closing the picture or opening
+                // a panel can leave the window below that floor (the OS min
+                // size only blocks the user's drag, it never resizes). Grow it
+                // back so the stage keeps its width.
+                if free && a.hold_stage.is_none() {
+                    let cur = ui.window().size().to_logical(sf);
+                    let target = fit_min.min(work_area(&ui).map(|(_, _, ww, _)| ww).unwrap_or(fit_min));
+                    if cur.width < target - 0.5 {
+                        let again = a
+                            .grow
+                            .map_or(true, |(w, at)| (w - target).abs() > 0.5 || at.elapsed() > Duration::from_millis(400));
+                        if again {
+                            a.grow = Some((target, Instant::now()));
+                            let size = LogicalSize::new(target, cur.height);
+                            ui.window().set_size(size);
+                            if let Some(wa) = work_area(&ui) {
+                                keep_on_screen(&ui, wa, size);
+                            }
+                            a.fit_set = Some((size.width, size.height));
+                        }
+                    } else {
+                        a.grow = None;
+                    }
+                }
+                if fit_room {
                     let key = (shown.0, shown.1, ui.get_settings_open());
                     if a.fitted != Some(key) {
                         a.fitted = Some(key);
                         a.fit_set = fit_window(&ui, shown, a.user_scale);
+                        a.settle = None;
                     } else if a.hold_stage.is_none() {
                         // Not a size ZenLink set: the user resized the window.
                         // Remember how big they want the picture.
                         let cur = ui.window().size().to_logical(sf);
                         let moved = a.fit_set.map(|(w, h)| (cur.width - w).abs() > 2.0 || (cur.height - h).abs() > 2.0).unwrap_or(false);
                         if moved {
-                            if let Some((dw, dh)) = default_fit(&ui, shown) {
-                                let cw = ui.get_chrome_w() + 2.0 * PIC_INSET;
-                                let ch = ui.get_chrome_h() + 2.0 * PIC_INSET;
-                                let k = ((cur.width - cw) / dw).min((cur.height - ch) / dh);
-                                if k.is_finite() && k > 0.0 {
-                                    a.user_scale = k.clamp(0.2, 4.0);
-                                }
+                            if let Some(k) = user_scale_of(&ui, shown, (cur.width, cur.height)) {
+                                a.user_scale = k;
                             }
                             a.fit_set = Some((cur.width, cur.height));
+                            a.settle = Some((cur.width, cur.height, Instant::now()));
+                        } else if let Some((_, _, at)) = a.settle {
+                            // The drag stopped here. A picture that fits by
+                            // height leaves glass on both sides; take the rest
+                            // once the width is already close to it.
+                            if at.elapsed() >= SNAP_SETTLE {
+                                a.settle = None;
+                                if p.fit != "fill" && p.fit != "cover" && !ui.get_settings_open() {
+                                    if let Some(size) = snap_to_picture(&ui, shown, cur) {
+                                        a.fit_set = Some(size);
+                                        if let Some(k) = user_scale_of(&ui, shown, size) {
+                                            a.user_scale = k;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
+                } else {
+                    a.settle = None;
                 }
                 // Dot field: ~30 fps, only while there is no picture.
                 let minimized = ui.window().is_minimized();

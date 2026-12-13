@@ -19,13 +19,13 @@ pub const DATA_DIR_NAME: &str = "ZenLink-Next";
 /// Window log file, in `log_dir()`. The stable build writes zenlink-next.log.
 pub const LOG_FILE_NAME: &str = "zenlink-next-v25.log";
 
-/// All logs (window, app windows, backend, crashes):
-/// `%LOCALAPPDATA%\ZenLink-Next\logs`, %TEMP% when that is unavailable.
+/// All logs (window, app windows, backend, crashes): `<data folder>\logs`.
 /// The backend (zenlink/paths.py LOG_DIR) uses the same folder.
 pub fn log_dir() -> PathBuf {
-    local_data_dir()
-        .map(|d| d.join("logs"))
-        .unwrap_or_else(std::env::temp_dir)
+    match local_data_dir() {
+        Some(d) => d.join("logs"),
+        None => std::env::temp_dir().join(DATA_DIR_NAME).join("logs"),
+    }
 }
 
 /// The beta's data folder inside a base folder such as %APPDATA% or %LOCALAPPDATA%.
@@ -33,9 +33,68 @@ pub fn data_dir_in(base: &Path) -> PathBuf {
     base.join(DATA_DIR_NAME)
 }
 
-/// `%LOCALAPPDATA%\ZenLink-Next`, when LOCALAPPDATA is set.
+/// `%LOCALAPPDATA%\ZenLink-Next`, or the first fallback that accepts a write.
+///
+/// Callers store native DLLs, platform-tools, driver kits and device lists
+/// here, so the folder has to be writable by *this* process.
 pub fn local_data_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|b| data_dir_in(Path::new(&b)))
+    static CHOSEN: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    resolve(&CHOSEN, "LOCALAPPDATA")
+}
+
+/// `%APPDATA%\ZenLink-Next`, or the first fallback that accepts a write.
+/// Settings and favourites live here (they survive a reinstall).
+pub fn app_data_dir() -> Option<PathBuf> {
+    static CHOSEN: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    resolve(&CHOSEN, "APPDATA")
+}
+
+/// Preference order for a data folder: the environment's own folder, then one
+/// beside the executable, then %TEMP%. Cached, because every candidate is
+/// probed with a real file.
+///
+/// The fallbacks are not cosmetic. Endpoint protection on some managed PCs
+/// refuses a write that crosses volumes (Lenovo Anti-Virus / Huorong does
+/// exactly that here), so a portable build running from `F:` or `D:` gets
+/// `Access denied (os error 5)` for anything under `%APPDATA%` on `C:`.
+/// Without this the window would run with logging and settings silently
+/// dead — the app looks fine and forgets every choice on restart.
+fn resolve(cache: &'static std::sync::OnceLock<Option<PathBuf>>, env: &str) -> Option<PathBuf> {
+    cache
+        .get_or_init(|| {
+            let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
+            if let Some(base) = std::env::var_os(env) {
+                candidates.push(data_dir_in(Path::new(&base)));
+            }
+            if let Some(dir) = exe_dir() {
+                candidates.push(dir.join(DATA_DIR_NAME));
+            }
+            candidates.push(std::env::temp_dir().join(DATA_DIR_NAME));
+            candidates.into_iter().find(|d| dir_accepts_file(d))
+        })
+        .clone()
+}
+
+/// Folder that holds the running executable.
+pub fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+}
+
+/// True when `dir` can be created and a file written inside it right now.
+pub fn dir_accepts_file(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".write-probe-{}", std::process::id()));
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -55,6 +114,14 @@ mod isolation_tests {
         let base = Path::new("base");
         assert_eq!(data_dir_in(base), base.join("ZenLink-Next"));
         assert_ne!(data_dir_in(base), base.join("ZenLink"));
+    }
+
+    #[test]
+    fn a_writable_folder_is_accepted() {
+        let tmp = std::env::temp_dir().join("zenlink-write-probe-test");
+        assert!(dir_accepts_file(&tmp));
+        assert!(tmp.is_dir());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

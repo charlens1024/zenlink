@@ -947,6 +947,10 @@ msgstr ""
 msgid "Rotation"
 msgstr ""
 
+#: apps/desktop/ui/app.slint:1538
+msgid "Turn the picture when a phone sends it upside down."
+msgstr ""
+
 #: apps/desktop/ui/app.slint:2247
 msgid "Record / stream in OBS"
 msgstr ""
@@ -2333,4 +2337,12 @@ msgstr ""
 
 #: apps/desktop/src/main.rs:5004
 msgid "sound"
+msgstr ""
+
+#: apps/desktop/ui/app.slint (control rail)
+msgid "Immersive mode — hide the left and bottom buttons"
+msgstr ""
+
+#: apps/desktop/ui/app.slint (header, while immersive)
+msgid "Leave immersive mode"
 msgstr ""

@@ -949,6 +949,10 @@ msgstr "Potret / lanskap otomatis"
 msgid "Rotation"
 msgstr "Rotasi"
 
+#: apps/desktop/ui/app.slint:1538
+msgid "Turn the picture when a phone sends it upside down."
+msgstr "Putar gambar saat ponsel mengirimnya terbalik."
+
 #: apps/desktop/ui/app.slint:2247
 msgid "Record / stream in OBS"
 msgstr "Rekam / live di OBS"
@@ -1453,6 +1457,14 @@ msgstr "Pisah ke jendela sendiri"
 msgid "Screen"
 msgstr "Layar"
 
+#: apps/desktop/ui/devices.slint:84
+msgid "Mirror"
+msgstr "Cermin"
+
+#: apps/desktop/ui/devices.slint:96
+msgid "Hide the device menu"
+msgstr "Sembunyikan menu perangkat"
+
 #: apps/desktop/ui/devices.slint:180
 msgid "Files"
 msgstr "File"
@@ -1953,6 +1965,31 @@ msgstr ", tanpa decoder di PC"
 msgid "Start mirroring first."
 msgstr "Mulai mirroring dulu."
 
+#: apps/desktop/ui/app.slint
+msgid "Screen off"
+msgstr "Layar mati"
+
+#: apps/desktop/ui/app.slint
+msgid "Phone screen off — click to light it again"
+msgstr "Layar HP mati — klik untuk menyalakan"
+
+#: apps/desktop/ui/app.slint
+msgid "Turn the phone screen off (mirroring and taps keep working)"
+msgstr "Matikan layar HP (mirroring dan sentuhan tetap jalan)"
+
+#: apps/desktop/ui/app.slint
+msgid "Turning the phone screen off works with Android phones only."
+msgstr "Mematikan layar hanya untuk HP Android."
+
+#: apps/desktop/ui/app.slint
+msgid "Phone screen off — the picture and taps keep working (Alt+O)"
+msgstr "Layar HP dimatikan — gambar dan sentuhan tetap jalan (Alt+O)"
+
+#: apps/desktop/ui/app.slint
+msgid "Phone screen on (Alt+O)"
+msgstr "Layar HP dinyalakan (Alt+O)"
+
+
 #: apps/desktop/src/main.rs:1916
 msgid "No picture to read yet."
 msgstr "Belum ada gambar untuk dibaca."
@@ -2140,6 +2177,10 @@ msgstr "Perlu izin"
 #: apps/desktop/src/main.rs:2854
 msgid "Pick a ready Android phone first."
 msgstr "Pilih HP Android yang siap dulu."
+
+#: apps/desktop/src/main.rs:3019
+msgid "Files are Android only for now."
+msgstr "Fitur file untuk Android saja saat ini."
 
 #: apps/desktop/src/main.rs:2894
 msgid "The window did not open: {e}"
@@ -2448,3 +2489,19 @@ msgstr "Kiri"
 #. added by hand
 msgid "Right"
 msgstr "Kanan"
+
+#. added by hand (BEST button in the toolbar)
+msgid "Best size — snap the window to the picture"
+msgstr "Ukuran optimal — sesuaikan jendela dengan gambar"
+
+#. added by hand
+msgid "Best size follows the picture — start mirroring first."
+msgstr "Ukuran optimal mengikuti gambar — mulai mirroring dulu."
+
+#. added by hand (immersive mode button in the toolbar)
+msgid "Immersive mode — hide the left and bottom buttons"
+msgstr "Mode imersif — sembunyikan tombol kiri dan bawah"
+
+#. added by hand (header, while immersive)
+msgid "Leave immersive mode"
+msgstr "Keluar dari mode imersif"
